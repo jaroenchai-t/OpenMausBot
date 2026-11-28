@@ -2,8 +2,8 @@
 // verified delivery into a line in the channel bot's conversation at the sender's signed level, and posts the run's
 // final reply back to the ActBot conversation.
 // Security invariants: only a verified envelope reaches a bot; level 1 is outside content that acts for nobody (the
-// relayed kind) in a conversation of its own opened at Ask, so nothing consequential runs without the owner; levels 2
-// and 3 are the sender's own request at the conversation's usual level, never Full access; the owner's local cap
+// relayed kind) in a conversation of its own, started only at Ask with no remembered permissions (the guarded route's
+// rule); levels 2 and 3 are the sender's own request in conversations opened at Ask, never Full access; the owner's local cap
 // (OMB_ACTBOT_MAX_LEVEL) lowers every level; a secret is never put in a line, a log or a reply.
 import { z } from "zod";
 import { readFileSync } from "node:fs";
@@ -80,7 +80,8 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     const known = threads.get(key);
     if (known && store.taskByThread(bot.id, known)) return known;
     const title = `ActBot · ${(env.conversation.title ?? env.sender.name).slice(0, 60)}`;
-    const task = store.createTask(bot.id, title, false, undefined, undefined, mode === "relay" ? "ask" : undefined);
+    // Opened at Ask whatever the bot's own level: a remote sender never inherits Full or auto-approval.
+    const task = store.createTask(bot.id, title, false, undefined, undefined, "ask");
     if (!task) return null;
     threads.set(key, task.threadId);
     saveThreads();

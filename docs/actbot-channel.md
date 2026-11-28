@@ -32,8 +32,8 @@ message text, and lowers it to `OMB_ACTBOT_MAX_LEVEL`.
 
 | Level | Who (decided by ActBot) | Here |
 |---|---|---|
-| 1 colleague | anyone in the org, and any bot without a delegation | a relayed line that acts for nobody, in a conversation of its own opened at Ask |
-| 2 supervisor | holds command rights over the bot in the Org Chart, or a delegation | the sender's own request, at the conversation's usual level |
+| 1 colleague | anyone in the org, and any bot without a delegation | a relayed line that acts for nobody, in a conversation of its own; taken only while that conversation is at Ask with no remembered permissions (else refused) |
+| 2 supervisor | holds command rights over the bot in the Org Chart, or a delegation | the sender's own request, in a conversation opened at Ask (the owner approves cards) |
 | 3 top lead | the owner, the home team's top named lead, the Platform Owner (humans only) | as level 2; may also approve the bot's cards with a signed approval (not built yet) |
 
 No level opens a conversation at Full access. The bot's final reply is posted back to the ActBot conversation.

@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ActBotClient, ActBotEnvelope, ActBotLevel } from "../actbot-channel.ts";
-import { createActBotChannelHost, type ActBotChannelDeps } from "./actbot-channel-host.ts";
+import type { DirectSendInput } from "../direct-send.ts";
+import { createActBotChannelHost, type ActBotChannelDeps, type ActBotRelayInput } from "./actbot-channel-host.ts";
 
 const DELIVERY = "55555555-5555-4555-8555-555555555555";
 const CONVERSATION = "66666666-6666-4666-8666-666666666666";
@@ -46,11 +47,11 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     activePath: () => [],
     onChange: () => () => {},
   } as unknown as ActBotChannelDeps["store"];
-  const send = vi.fn(async () => {
+  const send = vi.fn(async (_input: DirectSendInput) => {
     if (opts.sendFails && opts.sendFails-- > 0) throw Object.assign(new Error("busy"), { status: 409 });
     return { ok: true } as never;
   });
-  const relay = vi.fn(async () => ({}));
+  const relay = vi.fn(async (_input: ActBotRelayInput) => ({}));
   const host = createActBotChannelHost({
     client, dataDir: dir, botRef: "Mali", maxLevel: opts.maxLevel ?? 3, appVersion: "test", store, send, relay,
     busy: () => false, handedOn: () => false, queued: () => false, log: () => {},
@@ -86,7 +87,7 @@ describe("actbot channel host", () => {
     ctx = setup(envelope({ level: 3, levelReason: "bot_owner" }));
     await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
     expect(ctx.send).toHaveBeenCalledWith(expect.objectContaining({ admin: true }));
-    for (const task of ctx.tasks.values()) expect(task.approvalMode).not.toBe("full");
+    for (const task of ctx.tasks.values()) expect(task.approvalMode).toBe("ask");
   });
 
   it("caps the level at the owner's maximum", async () => {
@@ -102,7 +103,7 @@ describe("actbot channel host", () => {
     const relayThread = ctx.relay.mock.calls[0]![0].threadId;
     ctx.client.verify = vi.fn(async () => envelope({ jti: "99999999-9999-4999-8999-999999999999" })) as never;
     await ctx.host.handle({ deliveryId: "99999999-9999-4999-8999-999999999999", envelope: "jws" });
-    expect(ctx.send.mock.calls[0]![0].threadId).not.toBe(relayThread);
+    expect(ctx.send.mock.calls[0]?.[0].threadId).not.toBe(relayThread);
   });
 
   it("refuses a secret or an approval until those slices land, without storing anything", async () => {
