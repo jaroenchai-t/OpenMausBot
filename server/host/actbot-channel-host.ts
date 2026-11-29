@@ -29,7 +29,7 @@ import type { UsageTrigger } from "../usage-ledger.ts";
 export const ACTBOT_THREADS_FILE = "actbot-channel-threads.json";
 export const ACTBOT_RUNS_FILE = "actbot-channel-runs.json";
 export const ACTBOT_CARDS_FILE = "actbot-channel-cards.json";
-const HEARTBEAT_MS = 30_000, SETTLE_MS = 8_000, BACKOFF_MS = [2_000, 5_000, 15_000, 60_000], KEEP_RUN_MS = 6 * 3_600_000, REPLY_MAX = 12_000;
+const HEARTBEAT_MS = 30_000, SETTLE_MS = 8_000, BACKOFF_MS = [2_000, 5_000, 15_000, 60_000], KEEP_RUN_MS = 6 * 3_600_000, REPLY_MAX = 20_000;
 
 const runSchema = z.object({
   deliveryId: z.uuid(), conversationId: z.uuid(), botId: z.string(), threadId: z.string(), sendId: z.string(), at: z.number(),

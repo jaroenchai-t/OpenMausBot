@@ -71,7 +71,7 @@ export const actBotEnvelopeSchema = z.object({
     id,
     sequence: z.number().int().nonnegative(),
     sentAt: z.string(),
-    text: z.string().max(12_000).nullish(),
+    text: z.string().max(20_000).nullish(),
     label: plainText.max(80).nullish(),
     sealed: actBotSealedSchema.nullish(),
   }),
@@ -389,7 +389,7 @@ export function createActBotClient(options: ActBotClientOptions) {
       const r = await authed(`api/v1/conversations/${conversationId}/messages`, {
         method: "POST",
         headers: { "content-type": "application/json", "idempotency-key": card ? `actbot-card-${card.cardId}` : `actbot-reply-${inReplyTo}` },
-        body: JSON.stringify({ body: text, inReplyTo, ...(card ? { card } : {}) }),
+        body: JSON.stringify({ bodyMd: text, inReplyTo, ...(card ? { card } : {}) }),
       });
       if (!r.ok) throw new ActBotRefused(`reply refused (HTTP ${r.status})`, r.status);
     },
