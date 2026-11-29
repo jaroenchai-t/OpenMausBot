@@ -8,7 +8,15 @@ ADR 0011 and `docs/specs/actbot-channel.md`.
 
 1. In ActBot, an admin creates the Agent in its home team, the Platform Owner sets its **owner** (the employee who owns
    this bot), and someone allowed issues a **bootstrap code**.
-2. On this server set, then restart:
+2. **In Settings** (admin, self-hosted server): Advanced → **ActBot** → Set up: ActBot's address, the bot, the highest
+   level and an optional server label → Save. Then paste the bootstrap code → Enroll. No restart: the channel restarts
+   with the new settings, redeems the code at once and shows Connected, the agent ID and the secret key's ID (compare it
+   with the agent's page in ActBot). Enroll again replaces the credential; Turn off stops the channel and keeps the
+   credential. Settings are saved in `<data dir>/actbot-settings.json` (0600); the code is written to its 0600 file and
+   never shown again. Only an admin session reaches these routes (`/api/settings/actbot`, `/api/settings/actbot/enroll`);
+   a bot's shell on the same machine cannot.
+
+   **Or with the environment** (it wins over Settings, which then only shows the values), set then restart:
 
    | Variable | Value |
    |---|---|
@@ -18,7 +26,8 @@ ADR 0011 and `docs/specs/actbot-channel.md`.
    | `OMB_ACTBOT_ALLOW_HTTP` | `1` to allow a plain `http://` origin inside a trusted network only |
    | `OMB_ACTBOT_VM_ID` | optional label shown in ActBot |
 
-3. Write the code to `<data dir>/actbot-bootstrap-code` (mode 0600). The server enrolls with a P-256 key it makes,
+3. With the environment, write the code to `<data dir>/actbot-bootstrap-code` (mode 0600); it is picked up within a
+   minute. The server enrolls with a P-256 key it makes,
    pins ActBot's envelope keys, and deletes the code once ActBot answered it. The log shows `enrolled with ActBot`.
 
 Files in the data folder (all 0600): `actbot-channel.json` (credential), `actbot-channel-key.pem` (private key),
@@ -39,6 +48,9 @@ message text, and lowers it to `OMB_ACTBOT_MAX_LEVEL`.
 | 3 top lead | the owner, the home team's top named lead, the Platform Owner (humans only) | as level 2; may also approve the bot's cards from ActBot |
 
 No level opens a conversation at Full access. The bot's final reply is posted back to the ActBot conversation.
+A run that fails (an engine error) or is stopped here posts a fixed line instead (never the engine's error text, which
+can hold logs or paths). When a person on this server edits or sends an ActBot request again in its conversation, the
+answer to that newer copy goes back to the same ActBot conversation.
 
 ## Secrets
 
