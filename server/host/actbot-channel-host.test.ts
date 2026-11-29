@@ -95,6 +95,19 @@ describe("actbot channel host", () => {
   let ctx: ReturnType<typeof setup>;
   afterEach(() => ctx?.cleanup());
 
+  it("stops listening to the store when stopped, so Settings can swap the channel", () => {
+    ctx = setup(envelope());
+    const off = vi.fn();
+    const onChange = vi.fn(() => off);
+    const host = createActBotChannelHost({
+      client: ctx.client, dataDir: ctx.dir, botRef: "Mali", maxLevel: 2, appVersion: "test", store: { ...ctx.store, onChange } as ActBotChannelDeps["store"],
+      send: ctx.send, relay: ctx.relay, vault: ctx.vault, decide: ctx.decide, busy: () => false, handedOn: () => false, queued: () => false, log: () => {},
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    host.stop();
+    expect(off).toHaveBeenCalledTimes(1);
+  });
+
   it("sends a level-2 line as the sender's own request, named from signed fields", async () => {
     ctx = setup(envelope());
     await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });

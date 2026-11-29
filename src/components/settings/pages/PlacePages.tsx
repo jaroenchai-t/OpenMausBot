@@ -14,6 +14,7 @@ import { CacheKeepWarmSettings } from "../../CacheKeepWarmSettings";
 import { TeamPeopleCard } from "../../CloudAccountSettings";
 import { CloudKeepHere } from "../../CloudKeepHere";
 import { CustomDomainSettings } from "../../CustomDomainSettings";
+import { ActBotChannelSettings } from "../../ActBotChannelSettings";
 import { preloadConnectedApps } from "@/lib/connected-apps";
 import { DecisionModelSettings } from "../../DecisionModelSettings";
 import { DisplayNameSetting } from "../../DisplayNameSetting";
@@ -104,6 +105,8 @@ export function OverviewPage() {
     {/* Address: a self-hosted server's own web address, Advanced only. A Cloud's address is MausBot's to manage, so it
         has none here (no administrator or proxy steps for a person who has no server to set up). */}
     {place.kind === "server" && !ctx.client && <AdvancedSection anchor="address"><CustomDomainSettings /></AdvancedSection>}
+    {/* ActBot (Exaler Edition): connect one of this server's bots to an ActBot organization; admin only. */}
+    {place.kind === "server" && !ctx.client && ctx.admin && <AdvancedSection anchor="actbot"><ActBotChannelSettings /></AdvancedSection>}
   </>;
 }
 

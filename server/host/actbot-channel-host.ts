@@ -249,7 +249,7 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
   }
 
   const settleAll = () => { for (const run of runs.values()) void settle(run); };
-  store.onChange((change) => {
+  const unsubscribe = store.onChange((change) => {
     if (runs.size && (change.type === "message" || change.type === "message.patch" || change.type === "thread" || change.type === "thread.deleted")) {
       setImmediate(settleAll);
     }
@@ -312,6 +312,7 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
         await heartbeat();
         const items = await client.inbox(Math.floor(HEARTBEAT_MS / 1000));
         failures = 0;
+        if (stopped) return; // stopped while waiting: the lease lapses and Core delivers these again
         for (const item of items) await handle(item);
       } catch (error) {
         if (error instanceof ActBotRefused && error.status === 401 && /revoked|disabled/.test(error.message)) {
@@ -328,7 +329,7 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
 
   return {
     start(): void { void loop(); setTimeout(settleAll, 1_000).unref?.(); },
-    stop(): void { stopped = true; clearInterval(beat); },
+    stop(): void { stopped = true; clearInterval(beat); unsubscribe(); },
     /** For tests: one delivery as the loop would handle it. */
     handle,
     settleAll,
