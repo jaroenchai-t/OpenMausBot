@@ -355,6 +355,23 @@ export async function callTool(called: string, input: Json, context: ToolCallCon
       text: `Outstanding assignments of this conversation (${outstanding.length}):\n${outstanding.map((a) => `- ${assignmentLine(a)}`).join("\n")}\nEach resumes you when it settles; do not wait on them in this turn.`,
     };
   }
+  if (name === "actbot_list_bots") {
+    const { ok, status, body: r } = await apiResponse("/api/internal/actbot/bots");
+    if (!ok) return { text: String(r.error ?? `HTTP ${status}`), isError: true };
+    const bots = Array.isArray(r.bots) ? r.bots.filter(jsonRecord) : [];
+    if (!bots.length) return { text: "No ActBot teammates on other servers yet (or this server's ActBot channel is not enrolled)." };
+    return {
+      text: `ActBot teammates on other servers:\n${bots.map((b) => `- ${String(b.name)} [id: ${String(b.principalId)}${b.status ? `, ${String(b.status).toLowerCase()}` : ""}]`).join("\n")}\n\nAsk one with actbot_ask_bot, then end your turn: the answer resumes this conversation.`,
+    };
+  }
+  if (name === "actbot_ask_bot") {
+    if (typeof args.to !== "string" || !args.to.trim() || typeof args.message !== "string" || !args.message.trim()) {
+      return { text: "actbot_ask_bot takes to (a teammate's name from actbot_list_bots) and message.", isError: true };
+    }
+    const { ok, status, body: r } = await apiResponse("/api/internal/actbot/ask", { method: "POST", body: JSON.stringify({ to: args.to, message: args.message }) });
+    if (!ok) return { text: String(r.error ?? `HTTP ${status}`), isError: true };
+    return { text: `Sent to ${String(r.to)} through ActBot. Their answer resumes this conversation when it arrives: end your turn now.` };
+  }
   if (name === "list_bots") {
     const r = await api(`/api/internal/agents?self=${encodeURIComponent(BOT_ID)}`);
     // `elsewhere`: the person's bots in their other places, which can't be reached from here, so none is "no such bot".

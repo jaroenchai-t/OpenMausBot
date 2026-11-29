@@ -9614,6 +9614,8 @@
   "activity.tool.team.findTool": "Encontrar ferramenta",
   "activity.tool.team.generateImage": "Gerar imagem",
   "activity.tool.team.listBots": "Listar bots",
+  "activity.tool.team.actbotListBots": "Listando colegas do ActBot",
+  "activity.tool.team.actbotAskBot": "Perguntando a um colega do ActBot",
   "activity.tool.team.listRoomTargets": "Listar destinos do grupo",
   "activity.tool.team.listRooms": "Listar grupos",
   "activity.tool.team.listSharedComputers": "Listar computadores compartilhados",
