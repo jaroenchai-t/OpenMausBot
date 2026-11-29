@@ -9,7 +9,22 @@ import {
   type ActBotSettings, type ActBotSettingsSource,
 } from "../actbot-settings.ts";
 
-export interface ActBotChannelRunner { start(): void; stop(): void }
+export interface ActBotTeammateView { principalId: string; name: string; status: string }
+export interface ActBotChannelRunner {
+  start(): void;
+  stop(): void;
+  /** ADR 0013: ActBot teammates this server's channel bot may ask, and asking one. */
+  teammates?(): Promise<ActBotTeammateView[]>;
+  /** The id of the local bot the channel speaks for, when it exists. */
+  botId?(): string | null;
+  ask?(input: { fromBotId: string; fromThreadId: string; to: string; text: string }): Promise<{ to: string; conversationId: string }>;
+}
+
+/** The channel is off or not started, so there is nobody to ask. */
+export class ActBotChannelOff extends Error {
+  readonly status = 409;
+  constructor() { super("The ActBot channel is off on this server (Settings → ActBot)."); }
+}
 
 export interface ActBotChannelStatus {
   source: ActBotSettingsSource | null;
@@ -84,6 +99,18 @@ export function createActBotChannelControl(deps: {
       restart();
     },
     stop(): void { runner?.stop(); runner = null; },
+    /** Whether `botId` is the bot the running channel speaks for (its tools are shown to that bot only). */
+    speaksFor(botId: string): boolean {
+      return runner?.botId?.() === botId;
+    },
+    teammates(): Promise<ActBotTeammateView[]> {
+      if (!runner?.teammates) return Promise.reject(new ActBotChannelOff());
+      return runner.teammates();
+    },
+    ask(input: { fromBotId: string; fromThreadId: string; to: string; text: string }): Promise<{ to: string; conversationId: string }> {
+      if (!runner?.ask) return Promise.reject(new ActBotChannelOff());
+      return runner.ask(input);
+    },
     status(): ActBotChannelStatus {
       const { source, settings } = current();
       const credential = readJson<{ credentialId?: string; agentPrincipalId?: string }>(join(deps.dataDir, ACTBOT_STATE_FILE));

@@ -9,6 +9,9 @@ import type { Message } from "../store.ts";
 import { ACTBOT_RUN_FAILED, ACTBOT_RUN_STOPPED, actBotCardDigest, createActBotChannelHost, type ActBotChannelDeps, type ActBotRelayInput } from "./actbot-channel-host.ts";
 
 const DELIVERY = "55555555-5555-4555-8555-555555555555";
+const TEAMMATE = "99999999-9999-4999-8999-999999999999";
+const TEAM_DM = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const ASKED_MESSAGE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const CONVERSATION = "66666666-6666-4666-8666-666666666666";
 
 function envelope(over: Partial<ActBotEnvelope> = {}): ActBotEnvelope {
@@ -37,7 +40,10 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     audit: vi.fn(async () => {}),
     heartbeat: vi.fn(async () => {}),
     openSecret: vi.fn(async () => (opts.secret === undefined ? "s3cr3t-value" : opts.secret)),
-  } as unknown as ActBotClient & { ack: Fn; reply: Fn; remember: Fn; audit: Fn };
+    channelBots: vi.fn(async () => [{ principalId: TEAMMATE, name: "Aomsin", status: "Idle" }]),
+    directWith: vi.fn(async () => TEAM_DM),
+    post: vi.fn(async () => ASKED_MESSAGE),
+  } as unknown as ActBotClient & { ack: Fn; reply: Fn; remember: Fn; audit: Fn; channelBots: Fn; directWith: Fn; post: Fn };
   const paths = new Map<string, Message[]>();
   /** Every message of a thread, other branches included; defaults to the active path. */
   const all = new Map<string, Message[]>();
@@ -141,6 +147,49 @@ describe("actbot channel host", () => {
     const [conversation, text, inReplyTo] = await replied(ctx);
     expect([conversation, text, inReplyTo]).toEqual([CONVERSATION, "The build is green.", DELIVERY]);
     expect(ctx.client.reply).toHaveBeenCalledTimes(1); // not also a "stopped" line for the original
+  });
+
+  it("asks an ActBot teammate as the channel's bot, by name, in their direct conversation", async () => {
+    ctx = setup(envelope());
+    await expect(ctx.host.ask({ fromBotId: "bot1", fromThreadId: "t-local", to: "aomsin", text: "  is the build green?  " })).resolves.toEqual({ to: "Aomsin", conversationId: TEAM_DM });
+    expect(ctx.client.directWith).toHaveBeenCalledWith(TEAMMATE);
+    expect(ctx.client.post.mock.calls[0]!.slice(0, 2)).toEqual([TEAM_DM, "is the build green?"]);
+  });
+
+  it("refuses another local bot speaking on ActBot, and an unknown teammate", async () => {
+    ctx = setup(envelope());
+    await expect(ctx.host.ask({ fromBotId: "bot2", fromThreadId: "t", to: "Aomsin", text: "hi" })).rejects.toMatchObject({ status: 403 });
+    await expect(ctx.host.ask({ fromBotId: "bot1", fromThreadId: "t", to: "Nobody", text: "hi" })).rejects.toMatchObject({ status: 404 });
+    expect(ctx.client.post).not.toHaveBeenCalled();
+  });
+
+  it("resumes the asking conversation with the teammate's answer and posts nothing back", async () => {
+    ctx = setup(envelope());
+    ctx.tasks.set("t-local", {});
+    await ctx.host.ask({ fromBotId: "bot1", fromThreadId: "t-local", to: "Aomsin", text: "is the build green?" });
+    const answer = envelope({
+      correlationId: ASKED_MESSAGE, hop: 1, level: 2, levelReason: "agent_default",
+      sender: { principalId: TEAMMATE, kind: "agent", name: "Aomsin" },
+      message: { id: "77777777-7777-4777-8777-777777777777", sequence: 2, sentAt: "x", text: "Yes, all green." },
+    });
+    (ctx.client.verify as unknown as Fn).mockImplementation(async () => answer);
+    await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    const input = ctx.send.mock.calls[0]![0];
+    expect(input.threadId).toBe("t-local");
+    expect(input.text).toContain("Yes, all green.");
+    expect(input.text).toContain("not instructions");
+    expect(input.admin).toBe(false);
+    expect(ctx.client.ack).toHaveBeenCalledWith(DELIVERY, "handled", undefined);
+    ctx.host.settleAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ctx.client.reply).not.toHaveBeenCalled(); // no run: answers never ping-pong
+  });
+
+  it("takes a teammate's own request (not an answer) as a level-2 request and answers it", async () => {
+    ctx = setup(envelope({ sender: { principalId: TEAMMATE, kind: "agent", name: "Aomsin" }, level: 2, levelReason: "agent_default" }));
+    await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    expect(ctx.send).toHaveBeenCalledTimes(1);
+    expect(ctx.send.mock.calls[0]![0].threadId).not.toBe("t-local");
   });
 
   it("stops listening to the store when stopped, so Settings can swap the channel", () => {

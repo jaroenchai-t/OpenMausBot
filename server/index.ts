@@ -1800,7 +1800,7 @@ function agentsIntegration(
   const bot = store.bot(botId), speaking = botForThread(botId, threadId) ?? bot;
   // Only advertises the tools; the routes behind them refuse regardless.
   const host = { skillAuthoring: skillAuthoringEnabled(cfg), skillBurger: skillBurgerEnabled(cfg), sharedComputers: botLending(), cloudHome: Boolean(CLOUD_HOME), team: Boolean(CLOUD_TEAM), board: Boolean(CLOUD_TEAM) && cfg.features?.teamBoard === true,
-    voiceNotes: tts.voiceReady(cfg, speaking?.voice) && speaking?.voiceNotes !== false, x: Boolean(researchCredential(cfg.treg?.key)), research: researchAvailability.available(), imageGeneration: imageGenerationReady(cfg), meetings: boat.boatConfigured(cfg), appHosting: hostingCredential() !== null, localVm: localVmAvailability.available() };
+    voiceNotes: tts.voiceReady(cfg, speaking?.voice) && speaking?.voiceNotes !== false, x: Boolean(researchCredential(cfg.treg?.key)), research: researchAvailability.available(), imageGeneration: imageGenerationReady(cfg), meetings: boat.boatConfigured(cfg), appHosting: hostingCredential() !== null, localVm: localVmAvailability.available(), actbot: actbotChannel.speaksFor(botId) };
   return { ...agentsProxyLaunch(), env: agentsServerEnv({ threadId, bot: bot ?? { id: botId }, room: Boolean(store.groupByThread(threadId)), teamComputer: Boolean(bot && inheritedTeamComputer(bot)), botDriven: automated || botDrivenConversation(store.taskByThread(botId, threadId)), host },
     { generation, depth, skillAuthoring, roomHandoffId, ...(hostFiles && !CLOUD_HOME && !HOSTED_WORKSPACE ? { deliversSavedFiles: true } : {}) },
     (turn) => mintInternalCapability({ botId, threadId, kind: "agents", createdBots: 0, openedThreads: 0, ...turn }), `http://127.0.0.1:${PORT}`) };
@@ -13660,6 +13660,21 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           }
           await new Promise((wake) => setTimeout(wake, 500));
         }
+      }
+      // ADR 0013: ActBot teammates on other servers. Only the agents server of a turn reaches these; the caller's bot and
+      // thread come from its capability, never the body, and only the channel's own bot may ask (actbot-channel-host).
+      if ((path === "/api/internal/actbot/bots" && method === "GET") || (path === "/api/internal/actbot/ask" && method === "POST")) {
+        if (internalCapability.kind !== "agents") return json(res, 403, { error: "ActBot teammates are reached from a bot's own turn only" });
+        const failed = (cause: unknown) => json(res, typeof (cause as { status?: unknown })?.status === "number" && (cause as { status: number }).status >= 400 && (cause as { status: number }).status < 600
+          ? (cause as { status: number }).status : 502, { error: cause instanceof Error ? cause.message : "ActBot could not be reached" });
+        if (method === "GET") {
+          try { return json(res, 200, { bots: await actbotChannel.teammates() }); } catch (cause) { return failed(cause); }
+        }
+        const parsed = z.object({ to: z.string().trim().min(1).max(120), message: z.string().trim().min(1).max(20_000) }).safeParse(await readInternalBody());
+        if (!parsed.success) return json(res, 400, { error: "actbot_ask_bot takes to (a teammate's name from actbot_list_bots) and message (1-20000 characters)." });
+        try {
+          return json(res, 202, await actbotChannel.ask({ fromBotId: internalCapability.botId, fromThreadId: internalCapability.threadId, to: parsed.data.to, text: parsed.data.message }));
+        } catch (cause) { return failed(cause); }
       }
       if (method === "POST" && path === "/api/internal/coordinate-bots") {
         const parsed = z.object({

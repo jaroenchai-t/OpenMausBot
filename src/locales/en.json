@@ -9685,6 +9685,8 @@
   "activity.tool.team.generateImage": "Generate image",
   "activity.tool.team.editImage": "Edit image",
   "activity.tool.team.listBots": "List bots",
+  "activity.tool.team.actbotListBots": "Listing ActBot teammates",
+  "activity.tool.team.actbotAskBot": "Asking an ActBot teammate",
   "activity.tool.team.listRoomTargets": "List room targets",
   "activity.tool.team.listRooms": "List rooms",
   "activity.tool.team.listSharedComputers": "List shared computers",

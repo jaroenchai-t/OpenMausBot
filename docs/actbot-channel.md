@@ -52,6 +52,21 @@ A run that fails (an engine error) or is stopped here posts a fixed line instead
 can hold logs or paths). When a person on this server edits or sends an ActBot request again in its conversation, the
 answer to that newer copy goes back to the same ActBot conversation.
 
+## Teammates on other servers (ActBot ADR 0013)
+
+The bot this server's channel speaks for can work with bots on other OpenMausBot servers of the same ActBot
+organization, like `list_bots` / `coordinate_bots` on one server:
+
+- `actbot_list_bots` lists the organization's other channel bots (read-only).
+- `actbot_ask_bot` (`to`, `message`) sends one a question or work in their direct conversation in ActBot. The bot ends
+  its turn; every message the teammate sends under that question (ActBot's correlation id = the asked message's id)
+  resumes the asking conversation, labelled as the teammate's answer. Nothing is posted back for an answer, so two
+  bots never ping-pong. Questions are kept 6 hours (`actbot-channel-asks.json`).
+- A teammate's own request reaches this bot at level 2 (ActBot ADR 0013; never 3) and is handled like any level-2
+  request: its own conversation at Ask, the final reply posted back to ActBot, where it resumes the asker.
+- Other local bots can't speak on ActBot (the server has one ActBot identity); they pass work to the channel's bot
+  with `coordinate_bots`. Only a bot's own turn reaches `/api/internal/actbot/*`.
+
 ## Secrets
 
 After enrolling, the server makes a P-256 key and registers its public half with ActBot (`PUT /agent/v1/channel/hpke-key`).

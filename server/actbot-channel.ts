@@ -96,6 +96,14 @@ export const actBotEnvelopeSchema = z.object({
 });
 export type ActBotEnvelope = z.infer<typeof actBotEnvelopeSchema>;
 
+/** Another bot that speaks on the ActBot channel: a teammate this server's channel bot may ask (ADR 0013). */
+export interface ActBotTeammate { principalId: string; name: string; status: string }
+const agentPageSchema = z.object({
+  items: z.array(z.object({ principalId: id, displayName: plainName, status: z.string().max(40), channel: z.string().max(20).optional() })).max(500),
+  nextCursor: z.string().max(500).nullish(),
+});
+const idOnly = z.object({ id });
+
 const inboxSchema = z.object({ items: z.array(z.object({ deliveryId: id, envelope: z.string().min(1) })).max(100) });
 export interface ActBotDelivery { deliveryId: string; envelope: ActBotEnvelope }
 
@@ -392,6 +400,47 @@ export function createActBotClient(options: ActBotClientOptions) {
         body: JSON.stringify({ bodyMd: text, inReplyTo, ...(card ? { card } : {}) }),
       });
       if (!r.ok) throw new ActBotRefused(`reply refused (HTTP ${r.status})`, r.status);
+    },
+
+    /** Other bots of the organization that speak on the ActBot channel (ADR 0013 teammates), this one left out. */
+    async channelBots(): Promise<ActBotTeammate[]> {
+      const self = credential?.agentPrincipalId;
+      const found: ActBotTeammate[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < 20; page++) {
+        const r = await authed(`api/v1/agents?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+        if (!r.ok) throw new ActBotRefused(`agent list refused (HTTP ${r.status})`, r.status);
+        const body = agentPageSchema.parse(await r.json());
+        for (const a of body.items) {
+          if (a.channel === "ActBot" && a.principalId !== self) found.push({ principalId: a.principalId, name: a.displayName, status: a.status });
+        }
+        cursor = body.nextCursor ?? null;
+        if (!cursor) break;
+      }
+      return found;
+    },
+
+    /** The direct conversation with another principal: ActBot keeps one per pair and returns it again on a repeat. */
+    async directWith(principalId: string): Promise<string> {
+      const r = await authed("api/v1/conversations", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": `actbot-dm-${randomUUID()}` },
+        body: JSON.stringify({ kind: "Direct", title: null, memberPrincipalIds: [principalId] }),
+      });
+      if (!r.ok) throw new ActBotRefused(`conversation refused (HTTP ${r.status})`, r.status);
+      return idOnly.parse(await r.json()).id;
+    },
+
+    /** A new message (not a reply) in an ActBot conversation; `key` makes a retry post once. Returns its id, which
+     * ActBot uses as the thread's correlation id, so the answer to it carries that id. */
+    async post(conversationId: string, text: string, key: string): Promise<string> {
+      const r = await authed(`api/v1/conversations/${conversationId}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ bodyMd: text }),
+      });
+      if (!r.ok) throw new ActBotRefused(`message refused (HTTP ${r.status})`, r.status);
+      return idOnly.parse(await r.json()).id;
     },
 
     /** Reports an approval this bot took under a level-3 request, for ActBot's audit. A short label only. */
