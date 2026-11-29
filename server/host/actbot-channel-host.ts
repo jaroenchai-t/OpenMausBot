@@ -1,33 +1,59 @@
-// The ActBot channel on this server (ActBot ADR 0010, docs/actbot-channel.md): enrolls, long-polls the inbox, turns each
-// verified delivery into a line in the channel bot's conversation at the sender's signed level, and posts the run's
-// final reply back to the ActBot conversation.
+// The ActBot channel on this server (ActBot ADR 0011, docs/actbot-channel.md): enrolls, long-polls the inbox, turns each
+// verified delivery into a line in the channel bot's conversation at the sender's signed level, posts the run's final
+// reply and its waiting approvals back to the ActBot conversation, saves sealed secrets to the Vault, and applies
+// level-3 approval decisions.
 // Security invariants: only a verified envelope reaches a bot; level 1 is outside content that acts for nobody (the
 // relayed kind) in a conversation of its own, started only at Ask with no remembered permissions (the guarded route's
 // rule); levels 2 and 3 are the sender's own request in conversations opened at Ask, never Full access; the owner's local cap
-// (OMB_ACTBOT_MAX_LEVEL) lowers every level; a secret is never put in a line, a log or a reply.
+// (OMB_ACTBOT_MAX_LEVEL) lowers every level; a secret goes straight to the Vault, never into a line, a log or a reply,
+// and only level 3 replaces one the bot already has; an approval decides only a tool approval card this server posted,
+// once, while its digest still matches, and never as "always".
 import { z } from "zod";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { liveCardKind } from "../../shared/live-approval.ts";
 import type { ResolvedSender } from "../../shared/wire.ts";
 import { writeFileAtomic } from "../atomic.ts";
 import {
   ActBotRefused, actBotMode, actBotSenderName, dropBootstrapCode, effectiveLevel, readBootstrapCode,
-  type ActBotClient, type ActBotEnvelope, type ActBotLevel, type ActBotMode,
+  type ActBotCard, type ActBotClient, type ActBotEnvelope, type ActBotLevel, type ActBotMode,
 } from "../actbot-channel.ts";
+import type { RequestOutcome } from "../contracts.ts";
 import type { DirectSendInput, DirectSendReceipt } from "../direct-send.ts";
-import type { BotRecord, Store } from "../store.ts";
+import type { BotRecord, Message, Store } from "../store.ts";
 import { teamSlackPhase } from "./team-slack-host.ts";
 import type { UsageTrigger } from "../usage-ledger.ts";
 
 export const ACTBOT_THREADS_FILE = "actbot-channel-threads.json";
 export const ACTBOT_RUNS_FILE = "actbot-channel-runs.json";
+export const ACTBOT_CARDS_FILE = "actbot-channel-cards.json";
 const HEARTBEAT_MS = 30_000, SETTLE_MS = 8_000, BACKOFF_MS = [2_000, 5_000, 15_000, 60_000], KEEP_RUN_MS = 6 * 3_600_000, REPLY_MAX = 12_000;
 
 const runSchema = z.object({
   deliveryId: z.uuid(), conversationId: z.uuid(), botId: z.string(), threadId: z.string(), sendId: z.string(), at: z.number(),
+  mode: z.enum(["relay", "request"]).optional(),
 });
 type Run = z.infer<typeof runSchema>;
+
+/** A tool approval posted to ActBot, waiting for a level-3 decision. */
+const cardSchema = z.object({
+  cardId: z.string(), conversationId: z.uuid(), botId: z.string(), threadId: z.string(), requestId: z.string(),
+  action: z.string(), actionDigest: z.string(), at: z.number(),
+});
+type PostedCard = z.infer<typeof cardSchema>;
+
+/** What the card asks, bound to where it waits: any change to the tool, its wording or its place changes the digest. */
+export function actBotCardDigest(botId: string, threadId: string, message: { id: string; card?: Message["card"] }): string {
+  const card = message.card;
+  return createHash("sha256").update(JSON.stringify({
+    v: 1, botId, threadId, messageId: message.id, requestId: card?.requestId ?? "", tool: card?.tool ?? "", title: card?.title ?? "", subtitle: card?.subtitle ?? "",
+  })).digest("base64url");
+}
+
+type Taken = { outcome: "handled" | "later" } | { outcome: "refused"; reason: string };
+const refused = (reason: string): Taken => ({ outcome: "refused", reason });
 
 export interface ActBotRelayInput { botId: string; threadId: string; text: string; sendId: string; senderName: string; trigger: UsageTrigger }
 
@@ -46,6 +72,10 @@ export interface ActBotChannelDeps {
   send(input: DirectSendInput): Promise<DirectSendReceipt>;
   /** A relayed line that acts for nobody (the guarded route's kind). */
   relay(input: ActBotRelayInput): Promise<unknown>;
+  /** The Vault, for sealed secrets: whether the bot already has one by this name, and saving one kept to this bot. */
+  vault: { has(name: string, botId: string): boolean; save(name: string, value: string, botId: string): void };
+  /** Answers one approval card as the card's own buttons do: allow or deny once, never "always". */
+  decide(botId: string, threadId: string, requestId: string, behavior: "allow" | "deny"): Promise<RequestOutcome>;
   busy(botId: string, threadId: string): boolean;
   handedOn(threadId: string): boolean;
   queued(botId: string, threadId: string, sendId: string): boolean;
@@ -59,15 +89,20 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? ((line: string) => console.log(`actbot channel: ${line}`));
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.()));
-  const threadsFile = join(deps.dataDir, ACTBOT_THREADS_FILE), runsFile = join(deps.dataDir, ACTBOT_RUNS_FILE);
+  const threadsFile = join(deps.dataDir, ACTBOT_THREADS_FILE), runsFile = join(deps.dataDir, ACTBOT_RUNS_FILE), cardsFile = join(deps.dataDir, ACTBOT_CARDS_FILE);
 
   const threads = new Map<string, string>(Object.entries(readJson(threadsFile, z.record(z.string(), z.string())) ?? {}));
   const runs = new Map<string, Run>((readJson(runsFile, z.array(runSchema)) ?? []).map((run) => [run.deliveryId, run]));
+  const cards = new Map<string, PostedCard>((readJson(cardsFile, z.array(cardSchema)) ?? []).map((card) => [card.cardId, card]));
   const inFlight = new Set<string>(), unsettledSince = new Map<string, number>(), replying = new Set<string>();
-  let stopped = false;
+  let stopped = false, hpkeReady = false;
 
   const saveThreads = () => writeFileAtomic(threadsFile, `${JSON.stringify(Object.fromEntries(threads))}\n`, { mode: 0o600 });
   const saveRuns = () => writeFileAtomic(runsFile, `${JSON.stringify([...runs.values()])}\n`, { mode: 0o600 });
+  const saveCards = () => {
+    for (const [id, card] of cards) if (now() - card.at > KEEP_RUN_MS) cards.delete(id);
+    writeFileAtomic(cardsFile, `${JSON.stringify([...cards.values()])}\n`, { mode: 0o600 });
+  };
 
   function channelBot(): BotRecord | null {
     const ref = deps.botRef.trim();
@@ -88,16 +123,75 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     return task.threadId;
   }
 
-  async function take(deliveryId: string, env: ActBotEnvelope): Promise<"handled" | "refused" | "later"> {
-    // Secrets and approvals come with the HPKE key and the approval cards (next slices); until then both are refused, and
-    // a sealed value is never stored.
-    if (env.kind !== "message") return "refused";
+  /** A sealed secret goes to the Vault, kept to this bot under the sender's label; the value is never logged or echoed. */
+  async function takeSecret(deliveryId: string, env: ActBotEnvelope, bot: BotRecord): Promise<Taken> {
+    const value = await client.openSecret(env);
+    if (!value) return refused("secret_unreadable");
+    const name = env.message.label!.normalize("NFC").trim();
+    const level = effectiveLevel(env.level, deps.maxLevel);
+    // A colleague could plant a credential the bot then uses as its own, so level 1 sends none; level 2 adds one but
+    // never replaces one the bot already uses under that name.
+    if (level < 2) return refused("secret_level");
+    if (level < 3 && deps.vault.has(name, bot.id)) return refused("secret_exists");
+    try {
+      deps.vault.save(name, value, bot.id);
+    } catch {
+      return refused("secret_invalid");
+    }
+    log(`saved a secret from ActBot to ${bot.name}'s Vault`);
+    await client.reply(env.conversation.id, `Saved "${name}" to ${bot.name}'s Vault.`, deliveryId).catch(() => {});
+    return { outcome: "handled" };
+  }
+
+  /** A level-3 decision on a card this server posted: applied once, only while the card still asks the same thing. */
+  async function takeApproval(deliveryId: string, env: ActBotEnvelope): Promise<Taken> {
+    if (effectiveLevel(env.level, deps.maxLevel) < 3) return refused("approval_not_allowed");
+    const decision = env.approval!;
+    const card = cards.get(decision.cardId);
+    if (!card) return refused("unknown_card");
+    cards.delete(card.cardId);
+    saveCards();
+    const message = store.activePath(card.threadId).find((one) => one.id === card.cardId);
+    const live = message && liveCardKind(message.card) === "approval" && message.card?.requestId === card.requestId;
+    if (!live || actBotCardDigest(card.botId, card.threadId, message) !== card.actionDigest || decision.actionDigest !== card.actionDigest) {
+      return refused("card_changed");
+    }
+    const outcome = await deps.decide(card.botId, card.threadId, card.requestId, decision.decision === "approve" ? "allow" : "deny");
+    if (outcome === "unavailable") return refused("card_closed");
+    if (decision.decision === "approve") {
+      await client.audit(deliveryId, "card.approved_by_issuer", card.action, card.cardId)
+        .catch(() => log("an approval could not be reported to ActBot's audit"));
+    }
+    return { outcome: "handled" };
+  }
+
+  /** Tool approvals waiting in a request run, posted to its ActBot conversation once each for a level-3 decision. */
+  async function postCards(run: Run): Promise<void> {
+    if (run.mode !== "request") return;
+    for (const message of store.activePath(run.threadId)) {
+      if (liveCardKind(message.card) !== "approval" || cards.has(message.id) || message.id.length > 128) continue;
+      const card: ActBotCard = {
+        cardId: message.id, action: (message.card!.tool ?? "tool").slice(0, 80), actionDigest: actBotCardDigest(run.botId, run.threadId, message),
+      };
+      try {
+        await client.reply(run.conversationId, `Waiting for approval: ${message.card!.title}`.slice(0, 300), run.deliveryId, card);
+      } catch {
+        return; // posted on a later settle
+      }
+      cards.set(card.cardId, { ...card, conversationId: run.conversationId, botId: run.botId, threadId: run.threadId, requestId: message.card!.requestId!, at: now() });
+      saveCards();
+    }
+  }
+
+  async function take(deliveryId: string, env: ActBotEnvelope): Promise<Taken> {
+    if (env.kind === "approval") return takeApproval(deliveryId, env);
     const bot = channelBot();
-    if (!bot) { log("the configured bot does not exist"); return "later"; }
+    if (!bot) { log("the configured bot does not exist"); return { outcome: "later" }; }
+    if (env.kind === "secret") return takeSecret(deliveryId, env, bot);
     const level = effectiveLevel(env.level, deps.maxLevel);
     const mode = actBotMode(level);
     const threadId = threadFor(bot, env, mode);
-    if (!threadId) return "later";
+    if (!threadId) return { outcome: "later" };
     const sendId = `actbot-${deliveryId}`;
     const text = env.message.text!;
     const senderName = actBotSenderName(env, level);
@@ -112,13 +206,13 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
       }
     } catch (error) {
       const status = (error as { status?: unknown })?.status;
-      if (status === 409 || status === 423 || status === 429 || (typeof status === "number" && status >= 500)) return "later";
+      if (status === 409 || status === 423 || status === 429 || (typeof status === "number" && status >= 500)) return { outcome: "later" };
       log(`a delivery was refused by the bot (HTTP ${typeof status === "number" ? status : "?"})`);
-      return "refused";
+      return refused("bot_refused");
     }
-    runs.set(deliveryId, { deliveryId, conversationId: env.conversation.id, botId: bot.id, threadId, sendId, at: now() });
+    runs.set(deliveryId, { deliveryId, conversationId: env.conversation.id, botId: bot.id, threadId, sendId, at: now(), mode });
     saveRuns();
-    return "handled";
+    return { outcome: "handled" };
   }
 
   /** Posts a run's final reply once the conversation's records settle it; ended without text posts nothing. */
@@ -134,6 +228,10 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
       if (now() - since < SETTLE_MS) return;
     } else if (phase.state === "running" || phase.state === "waiting") {
       unsettledSince.delete(run.deliveryId);
+      if (phase.state === "waiting" && phase.waiting === "approval") {
+        replying.add(run.deliveryId);
+        await postCards(run).finally(() => replying.delete(run.deliveryId));
+      }
       return;
     }
     unsettledSince.delete(run.deliveryId);
@@ -167,6 +265,7 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
       await client.enroll(code, deps.vmId);
       dropBootstrapCode(deps.dataDir);
       log("enrolled with ActBot");
+      hpkeReady = false;
       return true;
     } catch (error) {
       // Core answered: the code is spent or wrong, so it is dropped; a network failure keeps it for the next try.
@@ -182,9 +281,9 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
       if (client.seen(item.deliveryId)) { await client.ack(item.deliveryId, "handled"); return; }
       const env = await client.verify(item.envelope);
       if (!env || env.jti !== item.deliveryId) { await client.ack(item.deliveryId, "refused", "bad_envelope"); client.remember(item.deliveryId); return; }
-      const outcome = await take(item.deliveryId, env);
-      if (outcome === "later") return; // the lease lapses and Core delivers it again
-      await client.ack(item.deliveryId, outcome, outcome === "refused" ? (env.kind === "message" ? "bot_refused" : `${env.kind}_not_supported`) : undefined);
+      const taken = await take(item.deliveryId, env);
+      if (taken.outcome === "later") return; // the lease lapses and Core delivers it again
+      await client.ack(item.deliveryId, taken.outcome, taken.outcome === "refused" ? taken.reason : undefined);
       client.remember(item.deliveryId);
     } finally {
       inFlight.delete(item.deliveryId);
@@ -203,6 +302,13 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     while (!stopped) {
       try {
         if (!(await ensureEnrolled())) { await sleep(60_000); continue; }
+        if (!hpkeReady) {
+          // Messages flow without it; only secrets wait for the key, so a refusal here is logged and retried.
+          hpkeReady = await client.ensureHpkeKey().then(() => true, (error: unknown) => {
+            log(`the secret key is not registered yet (${error instanceof ActBotRefused ? `HTTP ${error.status}` : "network"})`);
+            return false;
+          });
+        }
         await heartbeat();
         const items = await client.inbox(Math.floor(HEARTBEAT_MS / 1000));
         failures = 0;
@@ -210,6 +316,7 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
       } catch (error) {
         if (error instanceof ActBotRefused && error.status === 401 && /revoked|disabled/.test(error.message)) {
           client.reset();
+          hpkeReady = false;
           log("ActBot refused this credential; waiting for a new bootstrap code");
           continue;
         }

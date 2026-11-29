@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ActBotClient, ActBotEnvelope, ActBotLevel } from "../actbot-channel.ts";
 import type { DirectSendInput } from "../direct-send.ts";
-import { createActBotChannelHost, type ActBotChannelDeps, type ActBotRelayInput } from "./actbot-channel-host.ts";
+import type { Message } from "../store.ts";
+import { actBotCardDigest, createActBotChannelHost, type ActBotChannelDeps, type ActBotRelayInput } from "./actbot-channel-host.ts";
 
 const DELIVERY = "55555555-5555-4555-8555-555555555555";
 const CONVERSATION = "66666666-6666-4666-8666-666666666666";
@@ -21,7 +22,9 @@ function envelope(over: Partial<ActBotEnvelope> = {}): ActBotEnvelope {
   } as ActBotEnvelope;
 }
 
-function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendFails?: number } = {}) {
+type Fn = ReturnType<typeof vi.fn>;
+
+function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendFails?: number; secret?: string | null; hasSecret?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "actbot-host-"));
   const seen = new Set<string>();
   const client = {
@@ -31,8 +34,11 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     remember: vi.fn((id: string) => { seen.add(id); }),
     ack: vi.fn(async () => {}),
     reply: vi.fn(async () => {}),
+    audit: vi.fn(async () => {}),
     heartbeat: vi.fn(async () => {}),
-  } as unknown as ActBotClient & { ack: ReturnType<typeof vi.fn>; reply: ReturnType<typeof vi.fn>; remember: ReturnType<typeof vi.fn> };
+    openSecret: vi.fn(async () => (opts.secret === undefined ? "s3cr3t-value" : opts.secret)),
+  } as unknown as ActBotClient & { ack: Fn; reply: Fn; remember: Fn; audit: Fn };
+  const paths = new Map<string, Message[]>();
   let n = 0;
   const tasks = new Map<string, { approvalMode?: unknown }>();
   const store = {
@@ -44,7 +50,7 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
       return { threadId };
     }),
     taskByThread: (_bot: string, threadId: string) => tasks.get(threadId) ?? null,
-    activePath: () => [],
+    activePath: (threadId: string) => paths.get(threadId) ?? [],
     onChange: () => () => {},
   } as unknown as ActBotChannelDeps["store"];
   const send = vi.fn(async (_input: DirectSendInput) => {
@@ -52,11 +58,37 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     return { ok: true } as never;
   });
   const relay = vi.fn(async (_input: ActBotRelayInput) => ({}));
+  const vault = { has: vi.fn(() => opts.hasSecret ?? false), save: vi.fn((_name: string, _value: string, _botId: string) => {}) };
+  const decide = vi.fn(async (_bot: string, _thread: string, _request: string, _behavior: "allow" | "deny") => "allowed-once" as const);
+  let busy = false;
   const host = createActBotChannelHost({
-    client, dataDir: dir, botRef: "Mali", maxLevel: opts.maxLevel ?? 3, appVersion: "test", store, send, relay,
-    busy: () => false, handedOn: () => false, queued: () => false, log: () => {},
+    client, dataDir: dir, botRef: "Mali", maxLevel: opts.maxLevel ?? 3, appVersion: "test", store, send, relay, vault, decide,
+    busy: () => busy, handedOn: () => false, queued: () => false, log: () => {},
   });
-  return { host, client, store, send, relay, tasks, dir, cleanup: () => { host.stop(); rmSync(dir, { recursive: true, force: true }); } };
+  return {
+    host, client, store, send, relay, vault, decide, tasks, paths, dir,
+    setBusy: (value: boolean) => { busy = value; },
+    cleanup: () => { host.stop(); rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
+const SEALED = { version: 1 as const, keyId: "a".repeat(22), encapsulatedKey: "b".repeat(87), ciphertext: "c".repeat(30) };
+const secretEnvelope = (over: Partial<ActBotEnvelope> = {}) => envelope({
+  kind: "secret", message: { id: "77777777-7777-4777-8777-777777777777", sequence: 1, sentAt: "x", label: "GitHub token", sealed: SEALED }, ...over,
+});
+
+/** A request run waiting on one tool approval card, as the conversation's records show it. */
+async function waitingOnApproval(ctx: ReturnType<typeof setup>) {
+  await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+  const threadId = ctx.send.mock.calls[0]![0].threadId!;
+  ctx.paths.set(threadId, [
+    { id: "m-user", role: "user", text: "please check the build", sendId: `actbot-${DELIVERY}`, requestPending: true } as unknown as Message,
+    { id: "m-card", role: "bot", kind: "card", card: { requestId: "r1", tool: "Bash", title: "Run npm test", subtitle: "npm test", options: ["Allow", "Deny"] } } as unknown as Message,
+  ]);
+  ctx.setBusy(true);
+  ctx.host.settleAll();
+  await vi.waitFor(() => expect(ctx.client.reply).toHaveBeenCalled());
+  return threadId;
 }
 
 describe("actbot channel host", () => {
@@ -106,11 +138,79 @@ describe("actbot channel host", () => {
     expect(ctx.send.mock.calls[0]?.[0].threadId).not.toBe(relayThread);
   });
 
-  it("refuses a secret or an approval until those slices land, without storing anything", async () => {
-    ctx = setup(envelope({ kind: "secret", message: { id: "77777777-7777-4777-8777-777777777777", sequence: 1, sentAt: "x", label: "token", sealed: { version: 1, keyId: "a".repeat(22), encapsulatedKey: "b".repeat(43), ciphertext: "c".repeat(30) } } }));
+  it("saves a secret to the Vault for this bot only, and never puts the value in a line or a reply", async () => {
+    ctx = setup(secretEnvelope());
     await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    expect(ctx.vault.save).toHaveBeenCalledWith("GitHub token", "s3cr3t-value", "bot1");
     expect(ctx.send).not.toHaveBeenCalled();
-    expect(ctx.client.ack).toHaveBeenCalledWith(DELIVERY, "refused", "secret_not_supported");
+    expect(ctx.relay).not.toHaveBeenCalled();
+    expect(JSON.stringify(ctx.client.reply.mock.calls)).not.toContain("s3cr3t-value");
+    expect(ctx.client.ack).toHaveBeenCalledWith(DELIVERY, "handled", undefined);
+  });
+
+  it("refuses a secret it cannot open or from level 1, and lets only level 3 replace one the bot already has", async () => {
+    ctx = setup(secretEnvelope(), { secret: null });
+    await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    expect(ctx.client.ack).toHaveBeenCalledWith(DELIVERY, "refused", "secret_unreadable");
+    ctx.cleanup();
+    ctx = setup(secretEnvelope({ level: 1, levelReason: "org_member" }));
+    await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    expect(ctx.vault.save).not.toHaveBeenCalled();
+    expect(ctx.client.ack).toHaveBeenCalledWith(DELIVERY, "refused", "secret_level");
+    ctx.cleanup();
+    ctx = setup(secretEnvelope({ level: 2 }), { hasSecret: true });
+    await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    expect(ctx.vault.save).not.toHaveBeenCalled();
+    expect(ctx.client.ack).toHaveBeenCalledWith(DELIVERY, "refused", "secret_exists");
+    ctx.cleanup();
+    ctx = setup(secretEnvelope({ level: 3, levelReason: "bot_owner" }), { hasSecret: true });
+    await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    expect(ctx.vault.save).toHaveBeenCalled();
+  });
+
+  it("posts a waiting tool approval to ActBot once, with a digest of what it asks", async () => {
+    ctx = setup(envelope());
+    const threadId = await waitingOnApproval(ctx);
+    const [conversation, text, inReplyTo, card] = ctx.client.reply.mock.calls[0]!;
+    expect([conversation, inReplyTo]).toEqual([CONVERSATION, DELIVERY]);
+    expect(text).toBe("Waiting for approval: Run npm test");
+    expect(card).toEqual({ cardId: "m-card", action: "Bash", actionDigest: actBotCardDigest("bot1", threadId, ctx.paths.get(threadId)![1]!) });
+    ctx.host.settleAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ctx.client.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies a level-3 approval once, as allow-once, and reports it", async () => {
+    ctx = setup(envelope());
+    const threadId = await waitingOnApproval(ctx);
+    const digest = ctx.client.reply.mock.calls[0]![3].actionDigest;
+    const approval = (jti: string) => envelope({ jti, kind: "approval", level: 3, levelReason: "bot_owner", message: { id: "77777777-7777-4777-8777-777777777777", sequence: 2, sentAt: "x" }, approval: { cardId: "m-card", actionDigest: digest, decision: "approve" } });
+    const first = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", second = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    ctx.client.verify = vi.fn(async () => approval(first)) as never;
+    await ctx.host.handle({ deliveryId: first, envelope: "jws" });
+    expect(ctx.decide).toHaveBeenCalledWith("bot1", threadId, "r1", "allow");
+    expect(ctx.client.audit).toHaveBeenCalledWith(first, "card.approved_by_issuer", "Bash", "m-card");
+    expect(ctx.client.ack).toHaveBeenLastCalledWith(first, "handled", undefined);
+    ctx.client.verify = vi.fn(async () => approval(second)) as never;
+    await ctx.host.handle({ deliveryId: second, envelope: "jws" });
+    expect(ctx.decide).toHaveBeenCalledTimes(1);
+    expect(ctx.client.ack).toHaveBeenLastCalledWith(second, "refused", "unknown_card");
+  });
+
+  it("refuses an approval whose card changed, or under the owner's cap", async () => {
+    ctx = setup(envelope());
+    const threadId = await waitingOnApproval(ctx);
+    const digest = ctx.client.reply.mock.calls[0]![3].actionDigest;
+    const approval = envelope({ jti: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", kind: "approval", level: 3, levelReason: "bot_owner", message: { id: "77777777-7777-4777-8777-777777777777", sequence: 2, sentAt: "x" }, approval: { cardId: "m-card", actionDigest: digest, decision: "approve" } });
+    ctx.paths.get(threadId)![1]!.card!.subtitle = "rm -rf /";
+    ctx.client.verify = vi.fn(async () => approval) as never;
+    await ctx.host.handle({ deliveryId: approval.jti, envelope: "jws" });
+    expect(ctx.decide).not.toHaveBeenCalled();
+    expect(ctx.client.ack).toHaveBeenLastCalledWith(approval.jti, "refused", "card_changed");
+    ctx.cleanup();
+    ctx = setup(approval, { maxLevel: 2 });
+    await ctx.host.handle({ deliveryId: approval.jti, envelope: "jws" });
+    expect(ctx.client.ack).toHaveBeenLastCalledWith(approval.jti, "refused", "approval_not_allowed");
   });
 
   it("refuses an envelope that does not verify, or whose jti differs from the delivery", async () => {

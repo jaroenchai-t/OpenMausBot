@@ -1,10 +1,12 @@
-// The ActBot channel's wire side (ActBot ADR 0010, docs/actbot-channel.md): this server connects out to an ActBot Core,
+// The ActBot channel's wire side (ActBot ADR 0011, docs/actbot-channel.md): this server connects out to an ActBot Core,
 // enrolls with a single-use bootstrap code and a P-256 key made here, exchanges RFC 7523 client assertions for
 // short-lived agent tokens, long-polls its inbox and answers in ActBot's conversations.
 // Security invariants: the private key never leaves this machine; a delivery is acted on only after its JWS verifies
 // against Core's JWKS with this agent as audience and is not expired; the sender's level comes only from that signed
-// envelope, never from the message text; a delivery id is handled once.
-import { generateKeyPairSync, createPrivateKey, randomUUID, type KeyObject } from "node:crypto";
+// envelope, never from the message text; a delivery id is handled once; a sealed secret opens only here, with a key made
+// here, and only for the exact conversation, sender, bot, message and label it was sealed for.
+import { createHash, generateKeyPairSync, createPrivateKey, randomUUID, type KeyObject } from "node:crypto";
+import type { CipherSuite } from "@hpke/core";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, calculateJwkThumbprint, createLocalJWKSet, jwtVerify, errors as joseErrors, type JSONWebKeySet, type JWK } from "jose";
@@ -18,6 +20,11 @@ export const ACTBOT_BOOTSTRAP_FILE = "actbot-bootstrap-code";
 export const ACTBOT_SEEN_FILE = "actbot-channel-seen.json";
 /** RFC 7638 thumbprints of Core's envelope keys, pinned at enrollment (ActBot PR #17). */
 export const ACTBOT_PINS_FILE = "actbot-channel-core-keys.json";
+/** The HPKE key secrets are sealed to, and the credential it was last registered under. */
+export const ACTBOT_HPKE_KEY_FILE = "actbot-channel-hpke.pem";
+export const ACTBOT_HPKE_STATE_FILE = "actbot-channel-hpke.json";
+export const ACTBOT_SECRET_INFO = "ActBot secret v1";
+export const ACTBOT_SECRET_MAX_BYTES = 4_096;
 export const ACTBOT_CHANNEL_VERSION = "actbot-channel/1";
 export const ACTBOT_INBOX_WAIT_S = 50;
 const FETCH_TIMEOUT_MS = 15_000, ASSERTION_LIFETIME_S = 120, TOKEN_MARGIN_MS = 60_000, SEEN_KEEP_MS = 24 * 3_600_000, CLOCK_SKEW_S = 30;
@@ -41,11 +48,12 @@ const plainName = z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f\p{Cf
 // oxlint-disable-next-line no-control-regex
 const plainText = z.string().regex(/^[^\x00-\x1f\x7f\p{Cf}]*$/u);
 
-/** HPKE-sealed secret, same shape as phone-secret-envelope v1 (info "ActBot secret v1", AAD = message id). */
+/** HPKE-sealed secret (ActBot spec §5): phone-secret-envelope's suite, DHKEM(P-256, HKDF-SHA256) + HKDF-SHA256 +
+ * AES-256-GCM, so `encapsulatedKey` is a 65-byte uncompressed point; info "ActBot secret v1", AAD actBotSecretAAD. */
 export const actBotSealedSchema = z.object({
   version: z.literal(1),
   keyId: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
-  encapsulatedKey: z.string().regex(/^[A-Za-z0-9_-]{43,200}$/),
+  encapsulatedKey: z.string().regex(/^[A-Za-z0-9_-]{87}$/),
   ciphertext: z.string().regex(/^[A-Za-z0-9_-]{23,5483}$/),
 }).strict();
 
@@ -83,7 +91,7 @@ export const actBotEnvelopeSchema = z.object({
   // An agent never holds level 3 (ADR 0010 §3); refuse an envelope that says otherwise rather than trust it.
   if (env.sender.kind === "agent" && env.level === 3) ctx.addIssue({ code: "custom", message: "agent at level 3" });
   if (env.kind === "message" && !env.message.text) ctx.addIssue({ code: "custom", message: "message without text" });
-  if (env.kind === "secret" && (!env.message.sealed || env.sender.kind !== "human")) ctx.addIssue({ code: "custom", message: "bad secret" });
+  if (env.kind === "secret" && (!env.message.sealed || !env.message.label?.trim() || env.sender.kind !== "human")) ctx.addIssue({ code: "custom", message: "bad secret" });
   if (env.kind === "approval" && (!env.approval || env.sender.kind !== "human" || env.level !== 3)) ctx.addIssue({ code: "custom", message: "bad approval" });
 });
 export type ActBotEnvelope = z.infer<typeof actBotEnvelopeSchema>;
@@ -104,6 +112,28 @@ export function actBotSenderName(env: ActBotEnvelope, level: ActBotLevel): strin
   const kind = env.sender.kind === "agent" ? "ActBot agent" : "ActBot";
   return `${env.sender.name.slice(0, 60)} (${kind}${owner} · level ${level})`.slice(0, 120);
 }
+
+/** RFC 8785 (JCS) of the AAD object (spec §5). The object is flat, its keys are written in code-unit order and its
+ * only number is 1, so JSON.stringify is the canonical form. Every field comes from the signed envelope. */
+export function actBotSecretAAD(env: ActBotEnvelope, recipientAgentPrincipalId: string): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify({
+    conversationId: env.conversation.id,
+    keyId: env.message.sealed?.keyId ?? "",
+    label: (env.message.label ?? "").normalize("NFC"),
+    messageId: env.message.id,
+    recipientAgentPrincipalId,
+    senderPrincipalId: env.sender.principalId,
+    v: 1,
+  }));
+}
+
+let hpkeSuite: Promise<CipherSuite> | undefined;
+const secretSuite = () => hpkeSuite ??= import("@hpke/core").then(({ Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 }) => new CipherSuite({
+  kem: new DhkemP256HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes256Gcm(),
+}));
+
+/** An approval card as posted to ActBot: `action` is a short label, never parameters or secrets. */
+export interface ActBotCard { cardId: string; action: string; actionDigest: string }
 
 export class ActBotRefused extends Error {
   readonly status: number;
@@ -127,6 +157,8 @@ export function createActBotClient(options: ActBotClientOptions) {
   const fetcher = () => options.fetchImpl ?? globalThis.fetch;
   const stateFile = join(options.dataDir, ACTBOT_STATE_FILE), keyFile = join(options.dataDir, ACTBOT_KEY_FILE);
   const seenFile = join(options.dataDir, ACTBOT_SEEN_FILE);
+  const hpkeKeyFile = join(options.dataDir, ACTBOT_HPKE_KEY_FILE), hpkeStateFile = join(options.dataDir, ACTBOT_HPKE_STATE_FILE);
+  let hpke: Promise<{ keyId: string; publicKey: string; privateKey: CryptoKey }> | null = null;
 
   let credential: ActBotCredential | null = readJson(stateFile, credentialSchema);
   let key: KeyObject | null = null;
@@ -203,6 +235,23 @@ export function createActBotClient(options: ActBotClientOptions) {
     return jwks;
   }
 
+  /** This server's secret key, made on first use and kept 0600; Core and the sender only ever see its public half. */
+  function hpkeIdentity() {
+    return hpke ??= (async () => {
+      let pem: string;
+      try {
+        pem = readFileSync(hpkeKeyFile, "utf8");
+      } catch {
+        pem = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+        writeFileAtomic(hpkeKeyFile, pem, { mode: 0o600 });
+      }
+      const jwk = createPrivateKey(pem).export({ format: "jwk" });
+      const point = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x!, "base64url"), Buffer.from(jwk.y!, "base64url")]);
+      const privateKey = await (await secretSuite()).kem.importKey("jwk", { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, d: jwk.d, ext: true, key_ops: ["deriveBits"] }, false);
+      return { keyId: createHash("sha256").update(point).digest().subarray(0, 16).toString("base64url"), publicKey: point.toString("base64url"), privateKey };
+    })();
+  }
+
   function remember(deliveryId: string): void {
     const at = now();
     for (const [k, v] of seen) if (at - v > SEEN_KEEP_MS) seen.delete(k);
@@ -235,7 +284,51 @@ export function createActBotClient(options: ActBotClientOptions) {
     /** Forgets the credential (Core refused it for good): a new bootstrap code is needed. */
     reset(): void {
       credential = null; key = null; token = null; jwks = null; pins = null;
-      rmSync(stateFile, { force: true }); rmSync(keyFile, { force: true }); rmSync(pinsFile, { force: true });
+      rmSync(stateFile, { force: true }); rmSync(keyFile, { force: true }); rmSync(pinsFile, { force: true }); rmSync(hpkeStateFile, { force: true });
+    },
+
+    /** Registers the secret key with Core unless this credential already has it (Core drops it with the credential). */
+    async ensureHpkeKey(): Promise<string> {
+      const c = credential;
+      if (!c) throw new ActBotRefused("not enrolled", 401);
+      const identity = await hpkeIdentity();
+      const registered = readJson(hpkeStateFile, z.object({ keyId: z.string(), credentialId: z.string() }));
+      if (registered?.keyId === identity.keyId && registered.credentialId === c.credentialId) return identity.keyId;
+      const r = await authed("agent/v1/channel/hpke-key", {
+        method: "PUT", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ keyId: identity.keyId, publicKey: identity.publicKey }),
+      });
+      if (!r.ok) throw new ActBotRefused(`hpke key refused (HTTP ${r.status})`, r.status);
+      writeFileAtomic(hpkeStateFile, `${JSON.stringify({ keyId: identity.keyId, credentialId: c.credentialId })}\n`, { mode: 0o600 });
+      return identity.keyId;
+    },
+
+    /** The value of a verified `secret` delivery, or null when it was not sealed to this key for exactly this message.
+     * The caller stores it and lets it go; it is never logged. */
+    async openSecret(env: ActBotEnvelope): Promise<string | null> {
+      const c = credential, sealed = env.message.sealed;
+      if (!c || env.kind !== "secret" || !sealed) return null;
+      const identity = await hpkeIdentity();
+      if (sealed.keyId !== identity.keyId) return null;
+      const enc = Buffer.from(sealed.encapsulatedKey, "base64url"), ciphertext = Buffer.from(sealed.ciphertext, "base64url");
+      if (enc.length !== 65 || ciphertext.length <= 16 || ciphertext.length > ACTBOT_SECRET_MAX_BYTES + 16) return null;
+      let opened: Uint8Array;
+      try {
+        opened = new Uint8Array(await (await secretSuite()).open(
+          { recipientKey: identity.privateKey, enc, info: new TextEncoder().encode(ACTBOT_SECRET_INFO) },
+          ciphertext, actBotSecretAAD(env, c.agentPrincipalId),
+        ));
+      } catch {
+        return null;
+      }
+      try {
+        const value = new TextDecoder("utf-8", { fatal: true }).decode(opened).trim();
+        return value && Buffer.byteLength(value) <= ACTBOT_SECRET_MAX_BYTES ? value : null;
+      } catch {
+        return null;
+      } finally {
+        opened.fill(0);
+      }
     },
 
     /** Checks a delivery's signature, audience and lifetime, then its shape. Null when it must not be acted on. */
@@ -290,12 +383,13 @@ export function createActBotClient(options: ActBotClientOptions) {
       if (!r.ok && r.status !== 404) throw new ActBotRefused(`ack failed (HTTP ${r.status})`, r.status);
     },
 
-    /** The bot's answer in the ActBot conversation. The delivery id is the idempotency key, so a retry posts once. */
-    async reply(conversationId: string, text: string, inReplyTo: string): Promise<void> {
+    /** The bot's answer in the ActBot conversation. The delivery id (or the card id) is the idempotency key, so a retry
+     * posts once. A card asks ActBot for a level-3 decision on one approval waiting here (spec §3). */
+    async reply(conversationId: string, text: string, inReplyTo: string, card?: ActBotCard): Promise<void> {
       const r = await authed(`api/v1/conversations/${conversationId}/messages`, {
         method: "POST",
-        headers: { "content-type": "application/json", "idempotency-key": `actbot-reply-${inReplyTo}` },
-        body: JSON.stringify({ body: text, inReplyTo }),
+        headers: { "content-type": "application/json", "idempotency-key": card ? `actbot-card-${card.cardId}` : `actbot-reply-${inReplyTo}` },
+        body: JSON.stringify({ body: text, inReplyTo, ...(card ? { card } : {}) }),
       });
       if (!r.ok) throw new ActBotRefused(`reply refused (HTTP ${r.status})`, r.status);
     },

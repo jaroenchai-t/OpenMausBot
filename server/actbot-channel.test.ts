@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { SignJWT, exportJWK, jwtVerify, importSPKI } from "jose";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { ACTBOT_PINS_FILE, actBotMode, actBotSenderName, createActBotClient, effectiveLevel, readBootstrapCode, dropBootstrapCode, ACTBOT_BOOTSTRAP_FILE } from "./actbot-channel.ts";
+import { ACTBOT_PINS_FILE, ACTBOT_SECRET_INFO, actBotSecretAAD, actBotMode, actBotSenderName, createActBotClient, effectiveLevel, readBootstrapCode, dropBootstrapCode, ACTBOT_BOOTSTRAP_FILE } from "./actbot-channel.ts";
 
 const ORIGIN = "https://actbot.test";
 const ISSUER = "https://actbot.test/agent";
@@ -20,15 +20,20 @@ const IDS = {
   sender: "88888888-8888-4888-8888-888888888888",
 };
 
-interface FakeCore { fetch: typeof fetch; coreKey: KeyObject; setKey(key: KeyObject): void; enrolledSpki?: string; assertions: string[] }
+interface FakeCore { fetch: typeof fetch; coreKey: KeyObject; setKey(key: KeyObject): void; enrolledSpki?: string; assertions: string[]; hpkeKeys: Array<{ keyId: string; publicKey: string }> }
 
 function fakeCore(): FakeCore {
   const state: FakeCore = {
     coreKey: generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey,
     setKey(key) { state.coreKey = key; },
     assertions: [],
+    hpkeKeys: [],
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
+      if (url.pathname === "/agent/v1/channel/hpke-key" && init?.method === "PUT") {
+        state.hpkeKeys.push(JSON.parse(String(init.body)));
+        return new Response(null, { status: 204 });
+      }
       if (url.pathname === "/agent/v1/enroll") {
         const body = JSON.parse(String(init?.body));
         if (body.bootstrapCode !== "abe_good") return new Response("{}", { status: 400 });
@@ -59,6 +64,17 @@ function payload(over: Record<string, unknown> = {}) {
     level: 2, levelReason: "reporting_line", correlationId: "c1", hop: 0,
     ...over,
   };
+}
+
+/** What ActBot's browser does (spec §5): seal to the bot's registered key with the canonical AAD. */
+async function seal(publicKey: string, keyId: string, body: ReturnType<typeof payload>, value: string) {
+  const { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } = await import("@hpke/core");
+  const suite = new CipherSuite({ kem: new DhkemP256HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes256Gcm() });
+  const recipientPublicKey = await suite.kem.deserializePublicKey(Buffer.from(publicKey, "base64url"));
+  const env = { ...body, message: { ...body.message, sealed: { version: 1, keyId, encapsulatedKey: "", ciphertext: "" } } } as unknown as Parameters<typeof actBotSecretAAD>[0];
+  const sender = await suite.createSenderContext({ recipientPublicKey, info: new TextEncoder().encode(ACTBOT_SECRET_INFO) });
+  const ciphertext = await sender.seal(new TextEncoder().encode(value), actBotSecretAAD(env, IDS.agentPrincipal));
+  return { version: 1, keyId, encapsulatedKey: Buffer.from(sender.enc).toString("base64url"), ciphertext: Buffer.from(ciphertext).toString("base64url") };
 }
 
 async function sign(key: KeyObject, body: Record<string, unknown>, opts: { aud?: string; exp?: number; typ?: string } = {}) {
@@ -137,6 +153,25 @@ describe("actbot channel client", () => {
     const base = { kind: "approval", message: { id: IDS.message, sequence: 1, sentAt: "2026-11-28T00:00:00Z" }, approval };
     expect(await c.verify(await sign(core.coreKey, payload({ ...base, level: 2 })))).toBeNull();
     expect((await c.verify(await sign(core.coreKey, payload({ ...base, level: 3, levelReason: "bot_owner" }))))?.kind).toBe("approval");
+  });
+
+  it("registers its secret key once per credential and opens a secret sealed for exactly this message", async () => {
+    const c = client();
+    await c.enroll("abe_good");
+    const keyId = await c.ensureHpkeKey();
+    await c.ensureHpkeKey();
+    expect(core.hpkeKeys).toHaveLength(1);
+    expect(core.hpkeKeys[0]!.keyId).toBe(keyId);
+    expect(Buffer.from(core.hpkeKeys[0]!.publicKey, "base64url")).toHaveLength(65);
+
+    const label = "GitHub token";
+    const body = payload({ kind: "secret", message: { id: IDS.message, sequence: 1, sentAt: "2026-11-28T00:00:00Z", label, sealed: { version: 1, keyId, encapsulatedKey: "", ciphertext: "" } } });
+    const env = (await c.verify(await sign(core.coreKey, { ...body, message: { ...body.message, sealed: await seal(core.hpkeKeys[0]!.publicKey, keyId, body, "ghp_value") } })))!;
+    expect(env.kind).toBe("secret");
+    expect(await c.openSecret(env)).toBe("ghp_value");
+    // The same ciphertext presented for another sender or label does not open.
+    expect(await c.openSecret({ ...env, sender: { ...env.sender, principalId: IDS.agent } })).toBeNull();
+    expect(await c.openSecret({ ...env, message: { ...env.message, label: "Other" } })).toBeNull();
   });
 
   it("forgets a delivery id only after a day", async () => {
