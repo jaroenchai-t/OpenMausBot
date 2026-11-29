@@ -33,6 +33,15 @@ export function actBotStateLine(view: ActBotChannelView): { text: string; tone: 
   return { text: t("settings.actbot.needsCode"), tone: "warning" };
 }
 
+/** ActBot's answer to the code sent after `sentAfter`, once the channel has dropped it: null while it waits or on success. */
+export function actBotRefusal(view: ActBotChannelView | null, sentAfter: number | null): string | null {
+  if (!view || sentAfter === null || view.enrolled || view.codeWaiting) return null;
+  const refused = view.recent.find((r) => r.at > sentAfter && /^enrollment refused \(HTTP (\d+)\)/.test(r.line));
+  if (!refused) return null;
+  const status = /HTTP (\d+)/.exec(refused.line)?.[1] ?? "?";
+  return t("settings.actbot.refused", { status });
+}
+
 /** Settings → ActBot: connect this server's bot to an ActBot organization (docs/actbot-channel.md). Admin only; a
  * server whose environment sets OMB_ACTBOT_* shows the values without a form. The bootstrap code is sent once and
  * never shown again. */
@@ -49,6 +58,8 @@ export function ActBotChannelSettings() {
   const [code, setCode] = useState("");
   const [reenroll, setReenroll] = useState(false);
   const polls = useRef(0);
+  /** The channel's newest log time when a code was sent: a refusal logged after it answers that code. */
+  const [sentAfter, setSentAfter] = useState<number | null>(null);
 
   const take = (next: ActBotChannelView) => {
     setView(next);
@@ -98,11 +109,13 @@ export function ActBotChannelSettings() {
     body: JSON.stringify({ url: url.trim(), bot, maxLevel: Number(maxLevel), ...(vmId.trim() ? { vmId: vmId.trim() } : {}) }),
   }, t("settings.actbot.saved"));
   const turnOff = () => run("removing", { method: "DELETE" }, t("settings.actbot.turnedOff"));
-  const enroll = () => run("enrolling", { method: "POST", body: JSON.stringify({ code: code.trim(), ...(reenroll ? { reenroll: true } : {}) }) }, t("settings.actbot.codeSent"));
+  const enroll = () => { setSentAfter(view?.recent.at(-1)?.at ?? 0); return run("enrolling", { method: "POST", body: JSON.stringify({ code: code.trim(), ...(reenroll ? { reenroll: true } : {}) }) }, t("settings.actbot.codeSent")); };
 
   const state = view ? actBotStateLine(view) : null;
   const botName = view?.settings ? view.bots.find((b) => b.id === view.settings!.bot)?.name ?? view.settings.bot : null;
-  const message = error ? <span role="alert" className="text-danger">{error}</span> : notice ? <span role="status">{notice}</span> : undefined;
+  const refusal = actBotRefusal(view, sentAfter);
+  const shownError = error ?? refusal;
+  const message = shownError ? <span role="alert" className="text-danger">{shownError}</span> : notice ? <span role="status">{notice}</span> : undefined;
   const editable = view !== null && !view.managedByEnv;
 
   return (

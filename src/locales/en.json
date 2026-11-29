@@ -11584,6 +11584,7 @@
   "settings.actbot.enroll": "Enroll",
   "settings.actbot.enrollingNow": "Sending…",
   "settings.actbot.codeSent": "Code received. Enrolling with ActBot…",
+  "settings.actbot.refused": "ActBot refused the code (HTTP {status}). It may be wrong, expired, already used or made for another server label. Make a new one on the agent's page.",
   "settings.actbot.agent": "ActBot agent",
   "settings.actbot.reenroll": "Enroll again",
   "settings.actbot.secretKey": "Secret key",

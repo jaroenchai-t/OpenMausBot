@@ -11520,6 +11520,7 @@
   "settings.actbot.enroll": "Registrar",
   "settings.actbot.enrollingNow": "Enviando…",
   "settings.actbot.codeSent": "Código recebido. Registrando no ActBot…",
+  "settings.actbot.refused": "O ActBot recusou o código (HTTP {status}). Ele pode estar errado, expirado, já usado ou feito para outro rótulo de servidor. Gere um novo na página do agente.",
   "settings.actbot.agent": "Agente do ActBot",
   "settings.actbot.reenroll": "Registrar de novo",
   "settings.actbot.secretKey": "Chave de segredos",
