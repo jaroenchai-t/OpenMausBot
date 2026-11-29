@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { failedTurnCause } from "../../shared/failed-turn.ts";
 import { liveCardKind } from "../../shared/live-approval.ts";
 import type { ResolvedSender } from "../../shared/wire.ts";
 import { writeFileAtomic } from "../atomic.ts";
@@ -34,8 +35,37 @@ const HEARTBEAT_MS = 30_000, SETTLE_MS = 8_000, BACKOFF_MS = [2_000, 5_000, 15_0
 const runSchema = z.object({
   deliveryId: z.uuid(), conversationId: z.uuid(), botId: z.string(), threadId: z.string(), sendId: z.string(), at: z.number(),
   mode: z.enum(["relay", "request"]).optional(),
+  /** The sendId of a copy the person sent again in this conversation (edit or resend), answered instead of the original. */
+  followSendId: z.string().optional(),
 });
 type Run = z.infer<typeof runSchema>;
+
+/** Fixed words for a run that ended without an answer: the cause stays here (it can hold engine logs or paths). */
+export const ACTBOT_RUN_FAILED = "The bot could not finish this request: its run stopped with an error. Send it again to retry.";
+export const ACTBOT_RUN_STOPPED = "The bot stopped this request without an answer.";
+
+/** A failed-turn row (shared/failed-turn.ts) in the run after the request line, before the next person's line. */
+export function actBotRunFailed(path: readonly Message[], sendId: string): boolean {
+  const at = path.findIndex((message) => message.role === "user" && message.sendId === sendId);
+  if (at < 0) return false;
+  for (const message of path.slice(at + 1)) {
+    if (message.role === "user" && !message.steered) return false;
+    const tool = message.kind === "activity" ? message.tool : undefined;
+    if (tool && tool.ok === false && !(tool as { partial?: boolean }).partial && failedTurnCause(tool.name) !== null) return true;
+  }
+  return false;
+}
+
+/** When the request line left the active path because a person sent it again (an edit or a resend makes a sibling
+ * under the same parent), the newer sibling on the path: the run then answers that copy. */
+export function actBotResentCopy(all: readonly Message[], path: readonly Message[], sendId: string): Message | null {
+  if (path.some((message) => message.role === "user" && message.sendId === sendId)) return null;
+  const original = all.find((message) => message.role === "user" && message.sendId === sendId);
+  if (!original) return null;
+  const parent = original.parentId ?? null;
+  return path.find((message) => message.role === "user" && message.id !== original.id && (message.parentId ?? null) === parent
+    && message.at >= original.at && typeof message.sendId === "string" && message.sendId.length > 0) ?? null;
+}
 
 /** A tool approval posted to ActBot, waiting for a level-3 decision. */
 const cardSchema = z.object({
@@ -67,7 +97,7 @@ export interface ActBotChannelDeps {
   /** This build's version, reported in the heartbeat. */
   appVersion: string;
   vmId?: string;
-  store: Pick<Store, "bot" | "bots" | "createTask" | "taskByThread" | "activePath" | "onChange">;
+  store: Pick<Store, "bot" | "bots" | "createTask" | "taskByThread" | "activePath" | "messagesFor" | "onChange">;
   /** The composer's own send (index.ts acceptDirectSend): the sender's own request. */
   send(input: DirectSendInput): Promise<DirectSendReceipt>;
   /** A relayed line that acts for nobody (the guarded route's kind). */
@@ -219,9 +249,17 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
   async function settle(run: Run): Promise<void> {
     if (replying.has(run.deliveryId)) return;
     if (now() - run.at > KEEP_RUN_MS || !store.taskByThread(run.botId, run.threadId)) { runs.delete(run.deliveryId); saveRuns(); return; }
-    const phase = teamSlackPhase(store.activePath(run.threadId), run.sendId, {
-      queued: deps.queued(run.botId, run.threadId, run.sendId), busy: deps.busy(run.botId, run.threadId), handedOn: deps.handedOn(run.threadId),
-    });
+    const path = store.activePath(run.threadId);
+    const copy = actBotResentCopy(store.messagesFor(run.threadId), path, run.followSendId ?? run.sendId);
+    if (copy?.sendId) {
+      run.followSendId = copy.sendId;
+      saveRuns();
+      log("an ActBot request was sent again here; its answer goes back to ActBot");
+    }
+    const sendId = run.followSendId ?? run.sendId;
+    const busy = deps.busy(run.botId, run.threadId);
+    let phase = teamSlackPhase(path, sendId, { queued: deps.queued(run.botId, run.threadId, sendId), busy, handedOn: deps.handedOn(run.threadId) });
+    if (phase === "unsettled" && !busy && actBotRunFailed(path, sendId)) phase = { state: "failed" };
     if (phase === "unsettled") {
       const since = unsettledSince.get(run.deliveryId) ?? now();
       unsettledSince.set(run.deliveryId, since);
@@ -235,7 +273,13 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
       return;
     }
     unsettledSince.delete(run.deliveryId);
-    const text = phase !== "unsettled" && phase.state === "completed" ? phase.text : undefined;
+    // A completed run posts its reply (nothing when it ended without text); a failed or stopped one says so in fixed
+    // words, so the ActBot sender is not left with approval cards and no answer. An unsettled timeout posts nothing.
+    const text = phase === "unsettled" ? undefined
+      : phase.state === "completed" ? phase.text
+      : phase.state === "failed" ? ACTBOT_RUN_FAILED
+      : phase.state === "stopped" ? ACTBOT_RUN_STOPPED
+      : undefined;
     replying.add(run.deliveryId);
     try {
       if (text) await client.reply(run.conversationId, text.slice(0, REPLY_MAX), run.deliveryId);

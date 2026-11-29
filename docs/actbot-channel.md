@@ -48,6 +48,9 @@ message text, and lowers it to `OMB_ACTBOT_MAX_LEVEL`.
 | 3 top lead | the owner, the home team's top named lead, the Platform Owner (humans only) | as level 2; may also approve the bot's cards from ActBot |
 
 No level opens a conversation at Full access. The bot's final reply is posted back to the ActBot conversation.
+A run that fails (an engine error) or is stopped here posts a fixed line instead (never the engine's error text, which
+can hold logs or paths). When a person on this server edits or sends an ActBot request again in its conversation, the
+answer to that newer copy goes back to the same ActBot conversation.
 
 ## Secrets
 

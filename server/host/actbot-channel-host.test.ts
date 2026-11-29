@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ActBotClient, ActBotEnvelope, ActBotLevel } from "../actbot-channel.ts";
 import type { DirectSendInput } from "../direct-send.ts";
 import type { Message } from "../store.ts";
-import { actBotCardDigest, createActBotChannelHost, type ActBotChannelDeps, type ActBotRelayInput } from "./actbot-channel-host.ts";
+import { ACTBOT_RUN_FAILED, ACTBOT_RUN_STOPPED, actBotCardDigest, createActBotChannelHost, type ActBotChannelDeps, type ActBotRelayInput } from "./actbot-channel-host.ts";
 
 const DELIVERY = "55555555-5555-4555-8555-555555555555";
 const CONVERSATION = "66666666-6666-4666-8666-666666666666";
@@ -39,6 +39,8 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     openSecret: vi.fn(async () => (opts.secret === undefined ? "s3cr3t-value" : opts.secret)),
   } as unknown as ActBotClient & { ack: Fn; reply: Fn; remember: Fn; audit: Fn };
   const paths = new Map<string, Message[]>();
+  /** Every message of a thread, other branches included; defaults to the active path. */
+  const all = new Map<string, Message[]>();
   let n = 0;
   const tasks = new Map<string, { approvalMode?: unknown }>();
   const store = {
@@ -51,6 +53,7 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     }),
     taskByThread: (_bot: string, threadId: string) => tasks.get(threadId) ?? null,
     activePath: (threadId: string) => paths.get(threadId) ?? [],
+    messagesFor: (threadId: string) => all.get(threadId) ?? paths.get(threadId) ?? [],
     onChange: () => () => {},
   } as unknown as ActBotChannelDeps["store"];
   const send = vi.fn(async (_input: DirectSendInput) => {
@@ -66,7 +69,7 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     busy: () => busy, handedOn: () => false, queued: () => false, log: () => {},
   });
   return {
-    host, client, store, send, relay, vault, decide, tasks, paths, dir,
+    host, client, store, send, relay, vault, decide, tasks, paths, all, dir,
     setBusy: (value: boolean) => { busy = value; },
     cleanup: () => { host.stop(); rmSync(dir, { recursive: true, force: true }); },
   };
@@ -94,6 +97,51 @@ async function waitingOnApproval(ctx: ReturnType<typeof setup>) {
 describe("actbot channel host", () => {
   let ctx: ReturnType<typeof setup>;
   afterEach(() => ctx?.cleanup());
+
+  const msg = (over: Partial<Message>): Message => ({ id: "x", at: 1, role: "bot", kind: "text", text: "", parentId: null, ...over }) as unknown as Message;
+  async function sent(c: ReturnType<typeof setup>) {
+    await c.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    return c.send.mock.calls[0]![0].threadId!;
+  }
+  const replied = async (c: ReturnType<typeof setup>) => {
+    c.host.settleAll();
+    await vi.waitFor(() => expect(c.client.reply).toHaveBeenCalled());
+    return c.client.reply.mock.calls.at(-1)!;
+  };
+
+  it("tells ActBot in fixed words when the run failed, never the engine's error", async () => {
+    ctx = setup(envelope());
+    const threadId = await sent(ctx);
+    ctx.paths.set(threadId, [
+      msg({ id: "u1", role: "user", sendId: `actbot-${DELIVERY}`, requestPending: true, text: "please check the build" }),
+      msg({ id: "a1", kind: "activity", parentId: "u1", tool: { name: "error: Gemini exited SIGTERM /home/r64agent/secret-path", ok: false } as never }),
+    ]);
+    const [conversation, text, inReplyTo] = await replied(ctx);
+    expect([conversation, text, inReplyTo]).toEqual([CONVERSATION, ACTBOT_RUN_FAILED, DELIVERY]);
+    expect(String(text)).not.toContain("secret-path");
+  });
+
+  it("says the request stopped when it was cancelled here", async () => {
+    ctx = setup(envelope());
+    const threadId = await sent(ctx);
+    ctx.paths.set(threadId, [msg({ id: "u1", role: "user", sendId: `actbot-${DELIVERY}`, requestCancelled: true, text: "please check the build" })]);
+    const [, text] = await replied(ctx);
+    expect(text).toBe(ACTBOT_RUN_STOPPED);
+  });
+
+  it("answers ActBot with the reply to a copy sent again here (edit or resend)", async () => {
+    ctx = setup(envelope());
+    const threadId = await sent(ctx);
+    const original = msg({ id: "u1", at: 10, role: "user", sendId: `actbot-${DELIVERY}`, requestPending: true, text: "please check the build" });
+    const failed = msg({ id: "a1", at: 11, kind: "activity", parentId: "u1", tool: { name: "error: stopped", ok: false } as never });
+    const copy = msg({ id: "u2", at: 20, role: "user", sendId: "local-resend", requestPending: false, text: "please check the build" });
+    const answer = msg({ id: "b2", at: 21, parentId: "u2", text: "The build is green.", turnTerminal: true });
+    ctx.all.set(threadId, [original, failed, copy, answer]);
+    ctx.paths.set(threadId, [copy, answer]);
+    const [conversation, text, inReplyTo] = await replied(ctx);
+    expect([conversation, text, inReplyTo]).toEqual([CONVERSATION, "The build is green.", DELIVERY]);
+    expect(ctx.client.reply).toHaveBeenCalledTimes(1); // not also a "stopped" line for the original
+  });
 
   it("stops listening to the store when stopped, so Settings can swap the channel", () => {
     ctx = setup(envelope());
