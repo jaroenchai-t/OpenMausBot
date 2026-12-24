@@ -1,6 +1,6 @@
 // The bots' browser host on a personal Cloud, where a bot's browser opens in the Cloud's browser sandbox, against a fake
 // provider (cloud-browser/testing/fake-computer.ts): the switch's lever, a desktop install, and the rules kept for it.
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +11,8 @@ import { REDDIT_REFUSAL } from "../browser/egress/reddit.ts";
 import { DATA_DIR, type AppConfig } from "../config.ts";
 import type { Store } from "../store.ts";
 import { RELAY_KEY, startFakeComputer, type FakeComputer } from "../cloud-browser/testing/fake-computer.ts";
-import { LOCAL_SCHEME_REFUSAL } from "../cloud-browser/guards.ts";
+import { LOCAL_SCHEME_REFUSAL, PRIVATE_ADDRESS_REFUSAL } from "../cloud-browser/guards.ts";
+import { REOPENED_NOTE } from "../cloud-browser/index.ts";
 import { createBrowserHost, type BrowserHostDeps } from "./browser.ts";
 
 vi.mock("../browser-engine.ts", async (original) => {
@@ -124,10 +125,36 @@ describe("a personal Cloud's bot browser opens in the Cloud's browser sandbox", 
     expect(host.cloudBrowserReport()).toMatchObject({ fallbacks: { "own-key": 1 } });
   });
 
+  it("at the server's start, a sandbox no live bot has a profile in is deleted", async () => {
+    mkdirSync(join(DATA_DIR, "cloud-browser"), { recursive: true });
+    writeFileSync(join(DATA_DIR, "cloud-browser", "rails.json"), JSON.stringify({ carried: {} }));
+    const { host } = setup();
+    host.browserSweep.start();
+    await vi.waitFor(() => expect(fake.requests.filter((one) => one.method === "DELETE")).toHaveLength(1));
+    expect(fake.resumes()).toBe(0);
+  });
+
   it("a closing call never opens the sandbox", async () => {
     const { host } = setup();
     await host.browserIntegration(botId, undefined, undefined, "team", { opening: "agent_browser_close" });
     expect(fake.requests).toEqual([]);
+  });
+
+  it("a call the sandbox's guards refuse never wakes it: it is refused, and nothing opens", async () => {
+    const { host } = setup();
+    for (const url of ["http://127.0.0.1:9222/json/list", "file:///home/user/.omb-browser/"]) {
+      const call = { name: OPEN, arguments: { url } };
+      const browser = (await host.browserIntegration(botId, undefined, undefined, "team", { opening: OPEN, params: call }))!;
+      expect(browser.spec.env.AGENT_BROWSER_CDP, url).toBeUndefined();
+      const answer = await host.browserRuntime.agentRpc(browser.session, browser.spec, "tools/call", call) as { isError?: boolean; content: Array<{ text: string }> };
+      expect(answer.isError, url).toBe(true);
+      expect([PRIVATE_ADDRESS_REFUSAL, LOCAL_SCHEME_REFUSAL]).toContain(answer.content[0]!.text);
+    }
+    expect(fake.requests, "no relay call: nothing woken").toEqual([]);
+    expect(BrowserRuntime.prototype.agentRpc, "nothing reached the engine").not.toHaveBeenCalledWith(expect.anything(), expect.anything(), "tools/call", expect.anything(), expect.anything());
+    // A public site opens the sandbox as before.
+    const browser = (await host.browserIntegration(botId, undefined, undefined, "team", { opening: OPEN, params: { name: OPEN, arguments: { url: "https://93.184.215.14/" } } }))!;
+    expect(browser.spec.env.AGENT_BROWSER_CDP).toMatch(/^ws:\/\/127\.0\.0\.1:/);
   });
 
   it("a temporary or shared profile opens in the home: the sandbox keeps one profile per bot", async () => {
@@ -253,6 +280,30 @@ describe.skipIf(process.platform === "win32")("what keeps a session on the brows
     vi.setSystemTime(Date.now() + 60_000 + 1);
     await host.cloudBrowserSweep();
     expect(host.cloudBrowserBusy("browser"), "3 minutes after the call, the turn's hold notwithstanding").toBe(false);
+  });
+
+  it("the bot's close of its whole browser quits its Chrome in the sandbox and lets the sandbox sleep; closing one tab does not", async () => {
+    const { host, used } = setup();
+    const call = (browser: { session: string; spec: Parameters<Host["browserRuntime"]["agentRpc"]>[1] }, name: string, args: Record<string, unknown> = {}) =>
+      host.browserRuntime.agentRpc(browser.session, browser.spec, "tools/call", { name, arguments: args });
+    const browser = (await host.browserIntegration(botId, undefined, undefined, "team", { opening: "agent_browser_get_url" }))!;
+    await call(browser, "agent_browser_get_url");
+    await call(browser, "agent_browser_close", { tab: "t2" });
+    expect(fake.quits()).toEqual([]);
+    expect(host.cloudBrowserBusy("browser")).toBe(true);
+    const closing = (await host.browserIntegration(botId, undefined, undefined, "team", { opening: "agent_browser_close" }))!;
+    expect(closing.spec.env.AGENT_BROWSER_CDP, "the close reaches the sandbox's session").toBe(browser.spec.env.AGENT_BROWSER_CDP);
+    const closed = JSON.stringify(await call(closing, "agent_browser_close"));
+    expect(closed).toContain("sandbox:agent_browser_close");
+    expect(closed).not.toContain(REOPENED_NOTE);
+    expect(fake.quits()).toEqual(["quit-all"]);
+    expect(used.at(-1), "the sandbox keeps its idle window").toEqual(["browser", 3 * 60_000]);
+    expect(host.cloudBrowserBusy("browser")).toBe(false);
+    // The next call starts a fresh Chrome there, not the one the bot closed.
+    const next = (await host.browserIntegration(botId, undefined, undefined, "team", { opening: "agent_browser_get_url" }))!;
+    expect(JSON.stringify(await call(next, "agent_browser_get_url"))).toContain("sandbox:");
+    expect(fake.launches()).toBe(2);
+    expect(fake.resumes(), "opened again within the window: no start spent").toBe(0);
   });
 
   it("a failed call on a sandbox that stopped under the session ends it, so the next call opens again", async () => {

@@ -38,7 +38,7 @@ export interface PhonesDeps {
   sharedMembership(): boolean;
   store: Pick<Store, "appendMessage" | "bot" | "groupByThread" | "messagesFor">;
   sessions: Pick<SessionRegistry, "list" | "isLive" | "onSessionRevoked">;
-  routines(): { listRoutines(): Routine[] } | null;
+  routines(): { listRoutines(): Routine[]; routineHeld?(id: string): Readonly<Routine> | undefined } | null;
   ownerOrAdmin(auth: RequestAuth): boolean;
   cloudOwnerSession(auth: RequestAuth): boolean;
   /** The lent-Mac test on a Cloud home: null when the turn may use the owner's things. */
@@ -93,11 +93,29 @@ export function createPhones(deps: PhonesDeps) {
     if (deps.shared) return "shared";
     if (deps.cloudHome) return deps.cloudLendingRefusal(turn);
     if (!desktopPhones()) return deps.sharedMembership() ? "shared" : "service";
+    return desktopRefusal(turn, (session) => session.scopes.includes("admin"));
+  }
+
+  /** turnOwnerRefusal, naming the case where only devices signed in here for chat and approvals made the conversation
+   * someone else's: for the refusal's words only, the turn stays refused. */
+  function turnOwnerRefusalWords(turn: Turn): TurnOwnerRefusal | "chat-only-device" | null {
+    const why = turnOwnerRefusal(turn);
+    if (why !== "someone-else" || deps.shared || deps.cloudHome) return why;
+    return desktopRefusal(turn, (session) => session.scopes.includes("admin") || mayBeOwnersDevice(session)) === null ? "chat-only-device" : why;
+  }
+
+  /** A chat-only device that may be the owner's own: never a guest's, a team member's or someone's email sign-in, so they
+   * are not told to pair again with full access. */
+  function mayBeOwnersDevice(session: ReturnType<PhonesDeps["sessions"]["list"]>[number]): boolean {
+    return session.audience !== "guest" && session.teamRole === undefined && !session.email;
+  }
+
+  function desktopRefusal(turn: Turn, counts: (session: ReturnType<PhonesDeps["sessions"]["list"]>[number]) => boolean): TurnOwnerRefusal | null {
     const lending = desktopLendingTurn({ ...deps.cloudLendingTurn(turn), thread: store.messagesFor(turn.threadId) }, {
-      adminPersons: () => new Set(deps.sessions.list().filter((session) => session.scopes.includes("admin")).map((session) => personKey(session))),
+      adminPersons: () => new Set(deps.sessions.list().filter(counts).map((session) => personKey(session))),
       originIsUser: () => deps.originIsUser(turn),
       ownerWrote: (id) => {
-        const routine = deps.routines()?.listRoutines().find((candidate) => candidate.id === id);
+        const manager = deps.routines(), routine = manager?.routineHeld ? manager.routineHeld(id) : manager?.listRoutines().find((candidate) => candidate.id === id);
         return Boolean(routine && routineAuthors?.authored(routine.id, routine));
       },
     });
@@ -110,13 +128,18 @@ export function createPhones(deps: PhonesDeps) {
   };
 
   const host = createPhoneHost({
-    registry, jobs, dataDir: deps.dataDir, bot: (id) => store.bot(id), turnOwner,
+    registry, jobs, dataDir: deps.dataDir, bot: (id) => store.bot(id), turnOwner, owner,
     inRoom: (threadId) => Boolean(store.groupByThread(threadId)),
     appendMessage: (threadId, message) => { store.appendMessage(threadId, message as Parameters<typeof store.appendMessage>[1]); },
     active: deps.active,
   });
 
   return {
+    canTranscribeMemo(auth: RequestAuth): boolean {
+      if (!ownerOf(auth) || !phoneKey(auth)) return false;
+      if (auth.kind === "loopback") return !deps.cloudHome;
+      return deps.cloudHome && auth.via === "bearer" && !auth.session.installation && deps.sessions.isLive(auth.session.id);
+    },
     routineAuthors,
     fromPhone,
     noteSend: (sendId: string) => sends.note(sendId),
@@ -128,6 +151,7 @@ export function createPhones(deps: PhonesDeps) {
     },
     turnOwner,
     turnOwnerRefusal,
+    turnOwnerRefusalWords,
     /** Where the person is, from where the turn came from: the phone's send, the person at the computer, or nobody. */
     place(threadId: string, personAsked: boolean): PhonePlace {
       const request = deps.request(threadId);
@@ -135,13 +159,14 @@ export function createPhones(deps: PhonesDeps) {
       if (sends.has(line?.sendId)) return "phone";
       return personAsked && !request?.automation && request?.origin?.kind === "user" ? "computer" : "unattended";
     },
-    /** Only for the owner's own turn and a bot granted an app one of the owner's phones allows. */
+    /** Mounted whenever the bot could use the owner's phones; each call is still decided for its own turn. */
     integration(bot: BotRecord, turn: { threadId: string; generation: string }) {
-      return host.integration(bot, turnOwner({ botId: bot.id, ...turn }), () => deps.mint(bot.id, turn), deps.harnessUrl);
+      return host.integration(bot, turnOwner({ botId: bot.id, ...turn }) ?? owner(), () => deps.mint(bot.id, turn), deps.harnessUrl);
     },
-    /** A turn's phone parts: what it may use and where the person is, or (unmounted) why the owner's phone is not here. */
+    /** A turn's phone parts: what it may use and where the person is, or why the owner's phone is not the turn's to use. */
     promptParts(bot: PhoneBot, input: { mounted: boolean; offered: boolean; turn: Turn; place: PhonePlace }): PromptPart[] {
-      if (input.mounted) return host.parts(bot, turnOwner(input.turn), input.place);
+      const ownerKey = turnOwner(input.turn);
+      if (input.mounted && ownerKey !== null) return host.parts(bot, ownerKey, input.place);
       return [{ id: "device", label: "Phone", text: input.offered ? host.withheld(bot, owner()) : "" }];
     },
     /** The bot settings preview: the owner's phone as a turn at the computer would see it. */

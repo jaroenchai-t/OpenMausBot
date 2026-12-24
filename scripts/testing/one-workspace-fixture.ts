@@ -443,6 +443,8 @@ export async function launchHomeWorld(fx: CloudSendFixture, { chrome, versionEve
       if (railRef) await cdp.request("Emulation.setDeviceMetricsOverride", { width: railCovers ? size.width : 36, height: size.height, deviceScaleFactor: 2, mobile: false }, railRef.sessionId);
     },
     "rail:draws-frame": () => null,
+    // This harness keeps the rail at the window's edge (36px above): it lays no tabs in the page's top bar.
+    "rail:tabs": () => null,
     "desktop-notices:state": () => ({ seen: [...NOTICES], cloud: false }),
     "desktop-notices:seen": () => null,
     "cloud-plan:state": () => ({ status: "paid", tier: "pro", home: true }),
@@ -659,7 +661,7 @@ export async function launchHomeWorld(fx: CloudSendFixture, { chrome, versionEve
       targets: () => [win.webContents, railRef!.webContents],
       // main.mjs's switchEnvironment: This computer (its own copy, or back from a workspace), or My Cloud shown again.
       open: async (id: string) => {
-        if (id === environments.LOCAL_ID && clean!.profile()) { await (homeRef!.cloudOrigin() ? localProfiles!.open(clean!.profile()!) : localProfiles!.computer()); railHandlers?.changed(); return; }
+        if (id === environments.LOCAL_ID && clean!.profile()) { const mode = localProfiles!.mode(); await (mode === "cloud" || mode === "server" ? localProfiles!.open(clean!.profile()!) : localProfiles!.computer()); railHandlers?.changed(); return; }
         homeRef!.cancel();
         if (id === environments.LOCAL_ID) { persist(environments.withActive(envState, environments.LOCAL_ID)); await win.loadURL(`${localOrigin}/`).catch(() => {}); return; }
         const entry = envState.environments.find((candidate: any) => candidate.id === id);

@@ -9,11 +9,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { CloudLendingTurn } from "../cloud-lending.ts";
 import { splitSessionPrompt, type PromptSplitReceipt } from "../drivers/prompt-split.ts";
 import { PHONE_PLACE_PROMPT } from "../phones/instructions.ts";
+import type { PhoneToolsList } from "../phones/rpc.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import type { SessionRecord } from "../sessions.ts";
 import type { BotRecord } from "../store.ts";
 import { buildSystemPrompt } from "../system-prompt.ts";
 import { removeTempDir } from "../testing/cleanup.ts";
+import { personKey } from "../person-key.ts";
 import { createPhones, type PhonesDeps } from "./phones.ts";
 
 const THREAD = "thread-1";
@@ -110,8 +112,8 @@ describe("where the person is", () => {
   it("keeps the phone section's sender-dependent text out of the stable half, so alternating senders do not resend the prompt", () => {
     const { phones, send } = world();
     let hook = 0;
-    // What index.ts hands buildSystemPrompt for one turn: the device integration is mounted only on the owner's own
-    // turn, so the "device" part carries phoneSystemPrompt there and phoneWithheldPrompt on a webhook's.
+    // What index.ts hands buildSystemPrompt for one turn: the device server is mounted on both, and the "device" part
+    // carries phoneSystemPrompt on the owner's own turn and phoneWithheldPrompt on a webhook's.
     const promptFor = (sender: "person" | "webhook") => {
       if (sender === "person") send(phones.sendIdFor(loopback));
       else send(`webhook-send-${++hook}`, { automation: "webhook", origin: { kind: "outside" } });
@@ -137,14 +139,17 @@ describe("where the person is", () => {
 });
 
 describe("whose phones", () => {
-  it("only the owner's own requests and turns reach the desktop owner's phones", () => {
+  it("only the owner's own requests and turns may use the desktop owner's phones", async () => {
     const { phones, send } = world();
     expect(phones.fromPhone(session(PHONE_SESSION))).toBe(true);
     expect(phones.fromPhone(session(DESK_SESSION))).toBe(false);
     expect(phones.fromPhone(loopback)).toBe(false);
-    // No request this turn can prove: no phone.
+    // No request this turn can prove: the server is mounted, but this turn may not call it.
     expect(phones.turnOwner(TURN)).toBeNull();
     expect(phones.turnOwnerRefusal(TURN)).toBe("unproven");
+    expect(phones.integration(chief, TURN)).not.toBeNull();
+    expect(await phones.handle({ method: "tools/call", params: { name: "PHONE_GET_LOCATION", arguments: {} } }, TURN, () => {}))
+      .toMatchObject({ isError: true, structuredContent: { error: "This conversation can't use a phone: only the owner's own turns can." } });
     send(phones.sendIdFor(loopback));
     expect(phones.turnOwner(TURN)).toBe("owner");
     expect(phones.turnOwnerRefusal(TURN)).toBeNull();
@@ -153,7 +158,59 @@ describe("whose phones", () => {
     send("guest-send-0000000001", { origin: { kind: "user" } }, "p_guest");
     expect(phones.turnOwner(TURN)).toBeNull();
     expect(phones.turnOwnerRefusal(TURN)).not.toBeNull();
-    expect(phones.integration(chief, TURN)).toBeNull();
+    expect(phones.integration(chief, TURN)).not.toBeNull();
+  });
+
+  it("keeps the device server and tool list when a following turn may not use the phone", async () => {
+    const { phones, send } = world();
+    const listed = async () => (await phones.handle({ method: "tools/list" }, TURN, () => {}) as PhoneToolsList).tools.map((tool) => tool.name);
+    send(phones.sendIdFor(loopback));
+    const person = phones.integration(chief, TURN);
+    const ownerTools = await listed();
+    expect(person).not.toBeNull();
+    expect(ownerTools.length).toBeGreaterThan(0);
+    send("webhook-send-0000000001", { automation: "webhook", origin: { kind: "outside" } });
+    expect(phones.turnOwner(TURN)).toBeNull();
+    // One command, args and env for both turns: the engine stays warm. What the non-owner turn may do is per call.
+    expect(phones.integration(chief, TURN)).toEqual(person);
+    expect(await listed()).toEqual(ownerTools);
+    expect(await phones.handle({ method: "tools/call", params: { name: "PHONE_GET_LOCATION", arguments: {} } }, TURN, () => {}))
+      .toMatchObject({ isError: true, structuredContent: { error: "This conversation can't use a phone: only the owner's own turns can." } });
+  });
+
+  it("names a chat-only paired device as the only other writer, for the refusal's words only", () => {
+    const chatPhone = { id: "chat-phone", email: null, scopes: ["client"] } as unknown as SessionRecord;
+    const { phones, send } = world({ sessions: { list: () => [chatPhone], isLive: () => true, onSessionRevoked: () => () => {} } });
+    send(phones.sendIdFor(loopback));
+    expect(phones.turnOwnerRefusalWords(TURN)).toBeNull();
+    // A line from the chat-only phone, then the owner asks at the computer: still refused, and the words say why.
+    send("phone-send-0000000001", { origin: { kind: "user" } }, personKey(chatPhone));
+    send(phones.sendIdFor(loopback));
+    expect(phones.turnOwner(TURN)).toBeNull();
+    expect(phones.turnOwnerRefusal(TURN)).toBe("someone-else");
+    expect(phones.turnOwnerRefusalWords(TURN)).toBe("chat-only-device");
+    // Anyone else in the thread keeps the general words.
+    send("guest-send-0000000001", { origin: { kind: "user" } }, "p_guest");
+    send(phones.sendIdFor(loopback));
+    expect(phones.turnOwnerRefusalWords(TURN)).toBe("someone-else");
+  });
+
+  it("never tells a guest, a team member or someone signed in by email to pair again with full access", () => {
+    const others = [
+      { id: "guest-link", email: null, scopes: ["client"], audience: "guest" },
+      { id: "member-phone", email: null, scopes: ["client"], teamRole: "member" },
+      { id: "by-email", email: "ben@example.com", scopes: ["client"] },
+    ] as unknown as SessionRecord[];
+    for (const other of others) {
+      const { phones, send } = world({ sessions: { list: () => [other], isLive: () => true, onSessionRevoked: () => () => {} } });
+      // They wrote, then the owner asks at the computer.
+      send("other-send-0000000001", { origin: { kind: "user" } }, personKey(other));
+      send(phones.sendIdFor(loopback));
+      expect(phones.turnOwnerRefusalWords(TURN), `${other.id}, then the owner`).toBe("someone-else");
+      // They ask themselves.
+      send("other-send-0000000002", { origin: { kind: "user" } }, personKey(other));
+      expect(phones.turnOwnerRefusalWords(TURN), `${other.id} asking`).not.toBe("chat-only-device");
+    }
   });
 
   it("a Team Cloud or hosted workspace, a server several people sign in to, and a service-trust machine get no phone", () => {
@@ -169,13 +226,34 @@ describe("whose phones", () => {
     }
   });
 
-  it("on a Cloud home only the owner's session holds a phone, and only a turn the lent Mac would allow reaches it", () => {
+  it("on a Cloud home only the owner's session holds a phone, and the lent Mac decides which turns may call it", () => {
     let refusal: ReturnType<PhonesDeps["cloudLendingRefusal"]> = null;
     const { phones } = world({ cloudHome: true, cloudOwnerKey: "owner", cloudOwnerSession: (auth) => auth.kind === "session" && auth.session.id === PHONE_SESSION.id, cloudLendingRefusal: () => refusal });
     expect(phones.turnOwner(TURN)).toBe("owner");
     refusal = "someone-else";
     expect(phones.turnOwner(TURN)).toBeNull();
     expect(phones.turnOwnerRefusal(TURN)).toBe("someone-else");
-    expect(phones.integration(chief, TURN)).toBeNull();
+    // Mounted; the refused turn is told the phone is not its to use.
+    expect(phones.integration(chief, TURN)).not.toBeNull();
+    expect(phones.promptParts(chief, { mounted: true, offered: true, turn: TURN, place: "unattended" })).toEqual([
+      { id: "device", label: "Phone", text: expect.stringContaining("Paired: Omkar's iPhone.") },
+    ]);
   });
+});
+
+it("limits voice memos to personal desktop pairings or the personal Cloud owner", () => {
+  const paired = { ...loopback, companionDevice: "phone" };
+  const desk = world().phones;
+  expect(desk.canTranscribeMemo(paired)).toBe(true);
+  expect(desk.canTranscribeMemo(loopback)).toBe(false);
+  expect(desk.canTranscribeMemo(session(PHONE_SESSION))).toBe(false);
+  expect(world({ sharedMembership: () => true }).phones.canTranscribeMemo(paired)).toBe(false);
+  expect(world({ shared: true }).phones.canTranscribeMemo(paired)).toBe(false);
+  const cloud = { cloudHome: true, cloudOwnerKey: "owner", cloudOwnerSession: (a: RequestAuth) => a.kind === "session" && a.session.id === PHONE_SESSION.id };
+  const home = world(cloud).phones;
+  expect(home.canTranscribeMemo(session(PHONE_SESSION))).toBe(true);
+  expect(home.canTranscribeMemo(session(DESK_SESSION))).toBe(false);
+  expect(home.canTranscribeMemo(session({ ...PHONE_SESSION, cookieOnly: true }))).toBe(false);
+  expect(home.canTranscribeMemo(paired)).toBe(false);
+  expect(world({ ...cloud, shared: true }).phones.canTranscribeMemo(session(PHONE_SESSION))).toBe(false);
 });

@@ -1,8 +1,9 @@
 // A bot asks the person with a card in its own conversation: one it asks with its question tool, or the one a NEEDS
 // INPUT line leaves, in work handed on, in a room or in its own chat. The person answers it there, by tap or in words, or
 // from the copy in their inbox; the conversation that handed the work on hears that it waits, unless that conversation is
-// the person's inbox, which has the card itself. At Full access a teammate's question goes to its requester instead: its
-// card says who decides and what was picked, and blocks nothing. A card whose work ended, or that a newer question
+// the person's inbox, which has the card itself. A teammate's question its requester decides (at Full access, or below it
+// when that bot could decide it itself) shows a card that says who decides and what was picked, and blocks nothing; left
+// unanswered below Full access, that card asks the person. A card whose work ended, or that a newer question
 // replaced, closes, so nothing stale waits on the person.
 import { formatQuestionAnswers, isPersistentQuestionCard, shouldSettleRequestCard } from "../../shared/ask-question.ts";
 import { liveCardKind } from "../../shared/live-approval.ts";
@@ -35,6 +36,7 @@ export interface AskCardsDeps {
   store: Pick<Store, "bot" | "messagesFor" | "activePath" | "appendMessage" | "patchMessage" | "taskByThread" | "patchTask" | "group"
     | "groupTaskByThread" | "patchGroup" | "groupByThread">;
   node(id: string): HandoffView | undefined;
+  runningIn(threadId: string): HandoffView[];
   /** The conversation that handed this one its work, while that work is live. */
   delegatorOf(threadId: string): { threadId: string; botId?: string } | undefined;
   notify(notification: Notification | null): void;
@@ -180,18 +182,27 @@ export function createAskCards(deps: AskCardsDeps) {
     .filter((message) => !node.groupId || message.from?.botId === node.botId);
 
   /** The card a parked question asks with, in place of its NEEDS INPUT line; `card` presets its state. False when it was
-   * there already. */
+   * there already, unless it showed a requester deciding that left it unanswered: then it asks the person. */
   function questionCard(node: HandoffView, question: string, card: Partial<OptionCardData> = {}): boolean {
     const requestId = `${OPEN_QUESTION}${node.id}-${node.executions}`;
+    const shown = store.messagesFor(node.threadId).find((message) => message.card?.requestId === requestId && !message.inbox);
+    if (shown?.card && !card.answeredBy && shown.card.answeredBy?.kind === "bot" && shown.card.answeredText === undefined) {
+      const { answered: _answered, answeredBy: _decider, ...open } = shown.card;
+      const pick = withDefault(question).default;
+      store.patchMessage(node.threadId, shown.id, { card: { ...open, options: pick ? [pick] : [] } });
+      return true;
+    }
     if (store.messagesFor(node.threadId).some((message) => message.card?.requestId === requestId)) return false;
-    const asked = withDefault(question);
+    const since = node.startedAt ?? node.createdAt;
+    const reply = askersLines(node).findLast((message) => message.role === "bot" && message.kind === "text" && message.at >= since);
+    const asking = reply && needsInputQuestion(reply.text ?? "") !== undefined ? reply : undefined;
+    const parent = node.parentId && !node.groupId ? deps.node(node.parentId) : undefined;
+    const localQuestion = asking && parent && deps.keptPrivate(node.threadId, parent.threadId) ? needsInputQuestion(asking.text!) : undefined;
+    const asked = withDefault(localQuestion ?? question);
     const bot = store.bot(node.botId);
     const options = asked.default && !card.answeredBy ? [asked.default] : [];
     const full: OptionCardData = { title: "Your bot has a question", subtitle: asked.question, options, requestId, requestType: "question", ...card };
     const from = node.groupId && bot ? { from: { botId: bot.id, name: bot.name, color: bot.color } } : {};
-    const since = node.startedAt ?? node.createdAt;
-    const asking = askersLines(node).findLast((message) => message.role === "bot" && message.kind === "text" && message.at >= since
-      && needsInputQuestion(message.text ?? "") !== undefined);
     const before = asking ? beforeQuestion(asking.text!) : "";
     if (asking && !before) {
       store.patchMessage(node.threadId, asking.id, { kind: "options", text: asked.question, card: full });
@@ -381,6 +392,7 @@ export function createAskCards(deps: AskCardsDeps) {
   /** A bot's own reply in its own chat ended on a NEEDS INPUT line: the line becomes a question card the person taps or
    * answers in words, as their next message there. */
   function ownQuestion(botId: string, threadId: string, turnId: string): void {
+    if (deps.runningIn(threadId).some((node) => node.parentId && !node.groupId && node.botId === botId)) return;
     const reply = store.activePath(threadId).findLast((message) => message.role === "bot" && message.kind === "text" && message.turnId === turnId);
     const question = reply ? needsInputQuestion(reply.text ?? "") : undefined;
     if (!reply || question === undefined) return;

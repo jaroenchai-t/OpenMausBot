@@ -9,7 +9,7 @@ export const CRASH_AREAS = [
   "LiveDesktop", "LocalVmWorkspace", "MacLocalControl", "MarkdownFilePreview", "MenuMotion", "NewBotDialog",
   "PhoneAppDialog", "PlacesRail", "PluginsPanel", "ProIntroduction", "PublishedAppsPage",
   "RemoteAgentSettingsPanel", "RoomPanel", "RoutinesPage", "SavedWorkflowsCard", "ServerPairingCard",
-  "SettingsModal", "ShareBotDialog", "ShareDepartmentDialog", "SignedInSites", "SkillBurgersPage",
+  "SettingsModal", "ShareBotDialog", "ShareTemplateDialog", "SignedInSites", "SkillBurgersPage",
   "TailnetComputers", "TeamDialog", "TeamFilesPage", "TeamLibraryPanel", "TeamMapPage", "TeamSettingsDialog",
   "ToolPageShell", "TraceView", "TriggersPage", "VisibilitySection", "VoiceSettings", "VoiceSetupDialog",
   "WebhookTrigger", "WhatChangedView", "WorksOnGrid",
@@ -29,4 +29,19 @@ export function crashArea(componentStack: string | null | undefined): CrashArea 
     return KNOWN.has(name) ? (name as CrashArea) : "other";
   }
   return "other";
+}
+
+/** A component's name as a stack frame gives it (`at Name (file)` in Chromium, `Name@file` elsewhere): letters, digits,
+ * `_`, `$` and dots, 40 at most, so nothing else of the frame can ride along. */
+const FRAME_NAME = /^(?:at\s+)?([A-Za-z_$][\w$.]{0,39})(?=\s*\(|@|$)/;
+
+/** The component that threw, as the first frame of React's component stack names it (shortened by the minifier in a
+ * built page); null when that frame has no name. Never its file's address. */
+export function crashComponent(componentStack: string | null | undefined): string | null {
+  for (const line of String(componentStack ?? "").split("\n")) {
+    const frame = line.trim();
+    if (!frame) continue;
+    return FRAME_NAME.exec(frame)?.[1] ?? null;
+  }
+  return null;
 }

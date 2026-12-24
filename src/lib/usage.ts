@@ -10,15 +10,26 @@ export function hasFiniteCost(value: unknown): value is number {
 
 export function sumUsage(items: Array<TaskUsage | undefined>): TaskUsage {
   const out: TaskUsage = { ...EMPTY_USAGE };
+  let sawPriced = false;
+  let billing: TaskUsage["billing"];
   for (const u of items) {
     if (!u) continue;
     out.input += u.input;
     out.output += u.output;
     out.turns += u.turns;
     if (hasFiniteCost(u.cachedInput)) out.cachedInput = (out.cachedInput ?? 0) + u.cachedInput;
-    if (hasFiniteCost(u.costUsd)) out.costUsd = (out.costUsd ?? 0) + u.costUsd;
+    if (hasFiniteCost(u.costUsd)) {
+      out.costUsd = (out.costUsd ?? 0) + u.costUsd;
+      if (!sawPriced) {
+        sawPriced = true;
+        billing = u.billing;
+      } else if (billing !== u.billing) {
+        billing = "mixed";
+      }
+    }
   }
   if (items.some((u) => u && u.input > 0 && !cachedKnown(u))) delete out.cachedInput;
+  if (billing) out.billing = billing;
   return out;
 }
 
@@ -29,7 +40,8 @@ export function botUsage(bot: Pick<Bot, "tasks">): TaskUsage {
 export function formatTokens(n: number): string {
   if (!hasFiniteCost(n)) return "0";
   if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${trim(n / 1000)}k`;
+  // Round first: 999,500 and up would otherwise print as "1000k" instead of "1M".
+  if (Math.round(n / 1000) < 1000) return `${trim(n / 1000)}k`;
   return `${trim(n / 1_000_000)}M`;
 }
 const trim = (x: number) => (x >= 100 ? Math.round(x).toString() : x.toFixed(1).replace(/\.0$/, ""));
@@ -136,8 +148,9 @@ export function usageChip(u: TaskUsage): string {
   return t("chat.usage.inputShort", { tokens: formatTokens(u.input) });
 }
 
-export function costCaption(billing: "metered" | "subscription" | undefined): string {
+export function costCaption(billing: TaskUsage["billing"] | undefined): string {
   if (billing === "subscription") return t("chat.usage.captionSubscription");
+  if (billing === "local") return t("chat.usage.captionLocal");
   if (billing === "metered") return t("chat.usage.captionMetered");
   return t("chat.usage.captionEngine");
 }

@@ -274,6 +274,254 @@ describe("the Automations list switch", () => {
     expect(container.querySelector('[data-automation="orphan-hook"]')).toBeNull();
   });
 
+  describe("Pause all / Resume all", () => {
+    const setAll = () => container.querySelector<HTMLButtonElement>("[data-automations-set-all]");
+    const undo = () => [...document.querySelectorAll<HTMLButtonElement>("[role=status] button")].find((candidate) => candidate.textContent === "Undo");
+    const writes = () => fixture.api.mock.calls.filter(([, init]) => (init as { body?: string } | undefined)?.body)
+      .map(([calledPath, init]) => [calledPath, JSON.parse((init as { body: string }).body).enabled] as [string, boolean]);
+    const sorted = (list: Array<[string, boolean]>) => [...list].sort(([left], [right]) => left.localeCompare(right));
+    /** Each write answers with the automation as now saved, as the server does. */
+    function answerWrites() {
+      fixture.api.mockImplementation(async (path: unknown, init: unknown) => {
+        const body = (init as { body?: string } | undefined)?.body;
+        if (!body) return {};
+        const { enabled } = JSON.parse(body) as { enabled: boolean };
+        const id = String(path).split("/").pop();
+        if (String(path).startsWith("/api/routines/")) return { routine: { ...(fixture.state.routines as Array<{ id: string }>).find((item) => item.id === id), enabled } };
+        return { webhook: { ...(fixture.state.webhooks as Array<{ id: string }>).find((item) => item.id === id), enabled } };
+      });
+    }
+    const evening = { ...routine, id: "routine-2", name: "Evening digest" };
+    const statuses = () => Object.fromEntries([...container.querySelectorAll<HTMLElement>("[data-automation]")].map((item) => [item.dataset.automation, item.dataset.automationStatus]));
+    afterEach(() => { sessionStorage.clear(); vi.unstubAllGlobals(); });
+
+    it("pauses every automation listed without asking, offers Undo, and Undo turns them back on", async () => {
+      fixture.state.routines = [routine, evening];
+      const confirm = vi.fn(() => true);
+      vi.stubGlobal("confirm", confirm);
+      mountPage();
+      answerWrites();
+      expect(setAll()!.textContent).toBe("Pause all");
+      expect(setAll()!.className).toBe("ui-button ui-button-sm");
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Resume all"));
+      expect(confirm).not.toHaveBeenCalled();
+      expect(sorted(writes())).toEqual([["/api/routines/routine-1", false], ["/api/routines/routine-2", false], ["/api/webhooks/hook-1", false]]);
+      expect(statuses()).toEqual({ "routine-1": "paused", "routine-2": "paused", "hook-1": "paused" });
+      await vi.waitFor(() => expect(document.querySelector("[role=status]")?.textContent).toContain("Paused 3 automations."));
+      flushSync(() => undo()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Pause all"));
+      expect(sorted(writes().slice(3))).toEqual([["/api/routines/routine-1", true], ["/api/routines/routine-2", true], ["/api/webhooks/hook-1", true]]);
+      expect(statuses()).toEqual({ "routine-1": "working", "routine-2": "working", "hook-1": "working" });
+    });
+
+    it("resumes only what it paused: one already paused stays off", async () => {
+      fixture.state.routines = [routine, { ...evening, enabled: false, nextRunAt: null }];
+      mountPage();
+      answerWrites();
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Resume all"));
+      expect(sorted(writes())).toEqual([["/api/routines/routine-1", false], ["/api/webhooks/hook-1", false]]);
+      await vi.waitFor(() => expect(setAll()!.disabled).toBe(false));
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Pause all"));
+      expect(sorted(writes().slice(2))).toEqual([["/api/routines/routine-1", true], ["/api/webhooks/hook-1", true]]);
+      expect(statuses()["routine-2"]).toBe("paused");
+    });
+
+    it("leaves one the person switched by hand in between, and skips one deleted since", async () => {
+      fixture.state.routines = [routine, evening, { ...routine, id: "routine-3", name: "Weekly report" }];
+      mountPage();
+      answerWrites();
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Resume all"));
+      await vi.waitFor(() => expect(setAll()!.disabled).toBe(false));
+      flushSync(() => toggle("Morning summary").click());
+      await vi.waitFor(() => expect(row("routine-1").dataset.automationStatus).toBe("working"));
+      await vi.waitFor(() => expect(toggle("Morning summary").disabled).toBe(false));
+      flushSync(() => toggle("Morning summary").click());
+      await vi.waitFor(() => expect(row("routine-1").dataset.automationStatus).toBe("paused"));
+      fixture.state.webhooks = [];
+      flushSync(() => root!.render(createElement(TriggersPage, { onBack: vi.fn(), onOpenRoom: vi.fn() })));
+      const before = writes().length;
+      await vi.waitFor(() => expect(setAll()!.disabled).toBe(false));
+      expect(setAll()!.textContent).toBe("Resume all");
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Pause all"));
+      expect(sorted(writes().slice(before))).toEqual([["/api/routines/routine-2", true], ["/api/routines/routine-3", true]]);
+      expect(statuses()["routine-1"]).toBe("paused");
+    });
+
+    it("keeps Resume all after leaving the page and coming back, and never resumes what it did not pause once that is gone", async () => {
+      fixture.state.routines = [routine, evening];
+      mountPage();
+      answerWrites();
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Resume all"));
+      root!.unmount();
+      mountPage();
+      answerWrites();
+      expect(setAll()!.textContent).toBe("Resume all");
+      root!.unmount();
+      sessionStorage.clear();
+      mountPage();
+      expect(setAll()).toBeNull();
+    });
+
+    it("keeps one set per list shown: a department's Pause all is not resumed from another", async () => {
+      fixture.state.bots = [{ ...botA, section: "Social" }, { ...botB, section: "Dev" }] as unknown as Bot[];
+      fixture.state.sections = ["Dev", "Social"];
+      fixture.state.webhooks = [];
+      fixture.state.routines = [routine, evening, { ...routine, id: "dev-1", name: "Dev check", botId: "bot-b" }, { ...routine, id: "dev-2", name: "Dev deploy", botId: "bot-b" }];
+      mountPage();
+      answerWrites();
+      const department = container.querySelector<HTMLSelectElement>('select[aria-label="All departments"]')!;
+      const pick = (value: string) => { department.value = value; department.dispatchEvent(new Event("change", { bubbles: true })); };
+      flushSync(() => pick("Dev"));
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Resume all"));
+      expect(sorted(writes())).toEqual([["/api/routines/dev-1", false], ["/api/routines/dev-2", false]]);
+      flushSync(() => pick("Social"));
+      expect(setAll()!.textContent).toBe("Pause all");
+      flushSync(() => pick("all"));
+      expect(setAll()!.textContent).toBe("Pause all");
+      flushSync(() => pick("Dev"));
+      expect(setAll()!.textContent).toBe("Resume all");
+    });
+
+    it("Undo still turns back on what Pause all paused after the list shown changed", async () => {
+      fixture.state.bots = [{ ...botA, section: "Social" }, { ...botB, section: "Dev" }] as unknown as Bot[];
+      fixture.state.sections = ["Dev", "Social"];
+      fixture.state.webhooks = [];
+      fixture.state.routines = [routine, evening, { ...routine, id: "dev-1", name: "Dev check", botId: "bot-b" }, { ...routine, id: "dev-2", name: "Dev deploy", botId: "bot-b" }];
+      mountPage();
+      answerWrites();
+      const department = container.querySelector<HTMLSelectElement>('select[aria-label="All departments"]')!;
+      const pick = (value: string) => { department.value = value; department.dispatchEvent(new Event("change", { bubbles: true })); };
+      flushSync(() => pick("Dev"));
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(document.querySelector("[role=status]")?.textContent).toContain("Paused 2 automations."));
+      flushSync(() => pick("Social"));
+      flushSync(() => undo()!.click());
+      await vi.waitFor(() => expect(sorted(writes().slice(2))).toEqual([["/api/routines/dev-1", true], ["/api/routines/dev-2", true]]));
+    });
+
+    it("says a refusal below the list and keeps in the set only what it did turn off", async () => {
+      fixture.state.routines = [routine, evening];
+      mountPage();
+      let written = 0;
+      fixture.api.mockImplementation(async (path: unknown, init: unknown) => {
+        const body = (init as { body?: string } | undefined)?.body;
+        if (!body) return {};
+        if (++written === 2) throw new Error("The server is restarting");
+        const id = String(path).split("/").pop();
+        if (String(path).startsWith("/api/routines/")) return { routine: { ...(fixture.state.routines as Array<{ id: string }>).find((item) => item.id === id), enabled: false } };
+        return { webhook: { ...webhook, enabled: false } };
+      });
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(container.querySelector("[role=alert]")?.textContent).toBe("The server is restarting"));
+      const pausedIds = Object.entries(statuses()).filter(([, status]) => status === "paused").map(([id]) => id);
+      expect(pausedIds).toHaveLength(1);
+      expect(setAll()!.textContent).toBe("Resume all");
+      await vi.waitFor(() => expect(document.querySelector("[role=status]")?.textContent).toContain("Paused 1 automation."));
+      answerWrites();
+      await vi.waitFor(() => expect(setAll()!.disabled).toBe(false));
+      const before = writes().length;
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(setAll()!.textContent).toBe("Pause all"));
+      expect(writes().slice(before).map(([calledPath]) => calledPath.split("/").pop())).toEqual(pausedIds);
+    });
+
+    it("keeps every switch waiting while it writes, so a click cannot be undone by it", async () => {
+      fixture.state.routines = [routine, evening];
+      mountPage();
+      let release = () => {};
+      fixture.api.mockImplementation(async (path: unknown, init: unknown) => {
+        const body = (init as { body?: string } | undefined)?.body;
+        if (!body) return {};
+        await new Promise<void>((resolve) => { release = resolve; });
+        const id = String(path).split("/").pop();
+        return String(path).startsWith("/api/routines/")
+          ? { routine: { ...(fixture.state.routines as Array<{ id: string }>).find((item) => item.id === id), enabled: false } }
+          : { webhook: { ...webhook, enabled: false } };
+      });
+      flushSync(() => setAll()!.click());
+      await vi.waitFor(() => expect(writes()).toHaveLength(1));
+      expect(toggle("Morning summary").disabled).toBe(true);
+      expect(toggle("Sales form leads").disabled).toBe(true);
+      expect(setAll()!.disabled).toBe(true);
+      flushSync(() => toggle("Morning summary").click());
+      expect(writes()).toHaveLength(1);
+      for (let count = 1; count <= 3; count++) {
+        await vi.waitFor(() => expect(writes()).toHaveLength(count));
+        release();
+      }
+      await vi.waitFor(() => expect(toggle("Morning summary").disabled).toBe(false));
+      expect(writes().map(([, enabled]) => enabled)).toEqual([false, false, false]);
+    });
+
+    it("offers nothing when fewer than two automations have a switch, or in the calendar", () => {
+      fixture.state.routines = [{ ...routine, enabled: false, nextRunAt: null, schedule: { type: "once", at: now - 60_000 } }];
+      mountPage();
+      expect(setAll()).toBeNull();
+      root!.unmount();
+      fixture.state.routines = [routine, evening];
+      fixture.state.routinesFocus = { view: "calendar", nonce: 1 };
+      mountPage();
+      expect(setAll()).toBeNull();
+    });
+  });
+
+  describe("grouped by bot, with a search box", () => {
+    const groupNames = () => [...container.querySelectorAll("[data-automation-group] h2")].map((heading) => heading.textContent);
+    const search = () => container.querySelector<HTMLInputElement>("[data-automations-search]");
+    const type = (text: string) => flushSync(() => {
+      const input = search()!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const shown = () => [...container.querySelectorAll<HTMLElement>("[data-automation]")].map((item) => item.dataset.automation);
+
+    it("puts each bot's automations under its name, the bot whose automation comes first leading, and shows no heading for one bot", () => {
+      fixture.state.webhooks = [];
+      fixture.state.routines = [routine, { ...routine, id: "ledger-1", name: "Invoices", botId: "bot-b", nextRunAt: now + 5_400_000 }, { ...routine, id: "scout-2", name: "Evening summary", botId: "bot-a", nextRunAt: now + 7_200_000 }];
+      mountPage();
+      expect(groupNames()).toEqual(["Scout · 2", "Ledger · 1"]);
+      expect(shown()).toEqual(["routine-1", "scout-2", "ledger-1"]);
+      expect(container.querySelector('[data-automation-group="bot-a"] ul')!.getAttribute("aria-label")).toBe("Scout");
+      fixture.state.routines = [routine];
+      flushSync(() => root!.render(createElement(TriggersPage, { onBack: vi.fn(), onOpenRoom: vi.fn() })));
+      expect(groupNames()).toEqual([]);
+      expect(container.querySelector("[data-automation-group] ul")!.getAttribute("aria-label")).toBe("Automations");
+    });
+
+    it("offers a search only on a long list, finds by name, what it does or the bot's name, and says when nothing matches", () => {
+      fixture.state.webhooks = [];
+      fixture.state.routines = [routine];
+      mountPage();
+      expect(search()).toBeNull();
+      fixture.state.routines = Array.from({ length: 9 }, (_, index) => ({ ...routine, id: `r-${index}`, name: index === 3 ? "Weekly invoices" : `Check ${index}`, botId: index < 5 ? "bot-a" : "bot-b" }));
+      flushSync(() => root!.render(createElement(TriggersPage, { onBack: vi.fn(), onOpenRoom: vi.fn() })));
+      expect(search()).not.toBeNull();
+      type("INVOICES weekly");
+      expect(shown()).toEqual(["r-3"]);
+      expect(groupNames()).toEqual([]);
+      type("ledger");
+      expect(shown()).toEqual(["r-5", "r-6", "r-7", "r-8"]);
+      type("summary of your inbox");
+      expect(shown()).toHaveLength(9);
+      type("nothing like this");
+      expect(shown()).toEqual([]);
+      expect(container.querySelector("[data-automations-no-match]")!.textContent).toBe("No automations match “nothing like this”.");
+      flushSync(() => search()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true })));
+      expect(search()!.value).toBe("nothing like this");
+      flushSync(() => search()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+      expect(search()!.value).toBe("");
+      expect(shown()).toHaveLength(9);
+      expect(container.querySelector("[data-automations-no-match]")).toBeNull();
+    });
+  });
+
   describe("by department", () => {
     const sectioned = [{ ...botA, section: "Social" }, { ...botB, section: "Dev" }, { ...botB, id: "bot-c", name: "Atlas", threadId: "thread-c" }] as unknown as Bot[];
     const department = () => container.querySelector<HTMLSelectElement>('select[aria-label="All departments"]');
@@ -452,6 +700,128 @@ describe("the calendar", () => {
     await vi.waitFor(() => expect(shown("Dev sync")).toBeGreaterThan(0));
     expect(shown("All hands")).toBeGreaterThan(0);
     expect(shown("Social sync")).toBe(0);
+  });
+});
+
+describe("bots' check-backs and waits on the calendar", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const at = (hour: number, minute = 0) => new Date(2026, 9, 14, hour, minute).getTime();
+  const pending = [
+    { botId: "bot-a", kind: "checkBack", id: "c1", threadId: "thread-a2", text: "Look at the build", at: at(17) },
+    { botId: "bot-b", kind: "wait", id: "w1", threadId: "thread-b", text: "Wait for the deploy", at: at(17, 5) },
+    { botId: "deleted-bot", kind: "checkBack", id: "c2", threadId: "gone", text: "Orphan note", at: at(18) },
+    { botId: "bot-a", kind: "checkBack", id: "c3", threadId: "thread-a", text: "Next month", at: new Date(2026, 10, 20, 9).getTime() },
+  ];
+  const show = (props: { botFilter?: string; department?: string; timers?: boolean; now?: number; calls?: unknown[] } = {}) => {
+    vi.useFakeTimers({ toFake: props.timers ? ["Date", "setTimeout", "clearTimeout"] : ["Date"] });
+    vi.setSystemTime(props.now ?? new Date(2026, 9, 14, 8, 0).getTime());
+    fixture.state.bots = [{ ...botA, color: "blue", section: "Social" }, { ...botB, color: "green", section: "Dev" }] as unknown as Bot[];
+    fixture.state.routines = [];
+    fixture.state.groups = [];
+    fixture.api.mockImplementation(async (path: unknown) => path === "/api/pending" ? { items: [...pending] } : path === "/api/calendar-calls" ? { calls: props.calls ?? [] } : {});
+    return mount(createElement(AutomationsCalendar, { botFilter: props.botFilter ?? "all", department: props.department, onOpenAutomation: vi.fn(), onOpenRoom: vi.fn() }));
+  };
+  const pills = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>("[data-calendar-pending]")];
+
+  it("shows each bot's check-backs and waits of the week at their time, and none of a deleted bot", async () => {
+    const container = show();
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    expect(fixture.api).toHaveBeenCalledWith("/api/pending", { background: true });
+    const [check, wait] = pills(container);
+    expect(check!.dataset.calendarPending).toBe("checkBack");
+    expect(check!.textContent).toBe("Look at the build");
+    expect(check!.getAttribute("aria-label")).toMatch(/^Look at the build · Scout · Will check back 5:00\sPM$/);
+    expect(wait!.dataset.calendarPending).toBe("wait");
+    expect(wait!.getAttribute("aria-label")).toMatch(/^Wait for the deploy · Ledger · Waiting, until 5:05\sPM at the latest$/);
+    expect(parseFloat(wait!.style.top)).toBeGreaterThan(parseFloat(check!.style.top) + 15);
+    expect(container.textContent).not.toContain("Orphan note");
+  });
+
+  it("follows the bot and department filters", async () => {
+    let container = show({ botFilter: "bot-b" });
+    await vi.waitFor(() => expect(pills(container).map((pill) => pill.textContent)).toEqual(["Wait for the deploy"]));
+    root!.unmount();
+    container = show({ department: "Social" });
+    await vi.waitFor(() => expect(pills(container).map((pill) => pill.textContent)).toEqual(["Look at the build"]));
+  });
+
+  it("says when the read fails, keeps the last good pills, and reads again on Try again", async () => {
+    const container = show();
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    fixture.api.mockImplementation(async (path: unknown) => { if (path === "/api/pending") throw new Error("offline"); return {}; });
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(container.querySelector("[data-calendar-pending-error]")).not.toBeNull());
+    expect(pills(container)).toHaveLength(2);
+    fixture.api.mockImplementation(async (path: unknown) => path === "/api/pending" ? { items: pending.slice(1) } : {});
+    container.querySelector<HTMLButtonElement>("[data-calendar-pending-error] button")!.click();
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(1));
+    expect(container.querySelector("[data-calendar-pending-error]")).toBeNull();
+  });
+
+  it("treats an answer without the list as a failed read and keeps the pills", async () => {
+    const container = show();
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    fixture.api.mockImplementation(async () => ({}));
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(container.querySelector("[data-calendar-pending-error]")).not.toBeNull());
+    expect(pills(container)).toHaveLength(2);
+  });
+
+  it("reads again once the soonest one's time has passed, with no turn in between", async () => {
+    const container = show({ timers: true, now: at(16, 59) });
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    fixture.api.mockImplementation(async (path: unknown) => path === "/api/pending" ? { items: pending.slice(1) } : {});
+    await vi.advanceTimersByTimeAsync(65_000);
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(1));
+  });
+
+  it("keeps events at a pill's time in the left half, clear of the pill", async () => {
+    const call = (id: string, name: string, when: number) => ({ id, name, description: "", botIds: ["bot-a"], schedule: { type: "once", at: when }, durationMinutes: 15, attachments: [], nextRunAt: when, createdAt: 0, updatedAt: 0 });
+    const container = show({ calls: [call("five", "Five sync", at(17)), call("noon", "Noon sync", at(12))] });
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    const card = (name: string) => container.querySelector<HTMLElement>(`[data-event-card][aria-label^="${name}"]`)!;
+    await vi.waitFor(() => expect(card("Five sync")).not.toBeNull());
+    expect(card("Five sync").style.width).toBe("calc(50% - 4px)");
+    expect(card("Noon sync").style.width).toBe("calc(100% - 4px)");
+  });
+
+  const reads = () => fixture.api.mock.calls.filter(([path]) => path === "/api/pending").length;
+
+  it("still reads again when the view changes between the due time and the read", async () => {
+    const container = show({ timers: true, now: at(16, 59) });
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    const before = reads();
+    await vi.advanceTimersByTimeAsync(62_000);
+    const other = container.querySelector<HTMLButtonElement>("button[aria-pressed=false]")!;
+    flushSync(() => other.click());
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.waitFor(() => expect(reads()).toBe(before + 1));
+  });
+
+  it("sets the next wake-up again after a capped wait for a check-back more than 24 days away", async () => {
+    const container = show({ timers: true, now: at(19) });
+    const armed = vi.spyOn(window, "setTimeout");
+    const wakeUps = () => armed.mock.calls.filter(([, delay]) => (delay ?? 0) > 120_000);
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    await vi.waitFor(() => expect(wakeUps()).toHaveLength(1));
+    expect(wakeUps()[0]![1]).toBe(2 ** 31 - 1);
+    vi.setSystemTime(at(19) + 2 ** 31 - 1);
+    (wakeUps()[0]![0] as () => void)();
+    await vi.waitFor(() => expect(reads()).toBe(2));
+    await vi.waitFor(() => expect(wakeUps()).toHaveLength(2));
+    expect(Math.abs(wakeUps()[1]![1]! - (pending[3]!.at - (at(19) + 2 ** 31 - 1) + 5_000))).toBeLessThan(1_000);
+    armed.mockRestore();
+  });
+
+  it("opens the conversation the item is in, without starting a new automation", async () => {
+    const container = show();
+    await vi.waitFor(() => expect(pills(container)).toHaveLength(2));
+    fixture.dispatch.mockReset();
+    const [check] = pills(container);
+    flushSync(() => check!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })));
+    flushSync(() => check!.click());
+    expect(fixture.dispatch).toHaveBeenCalledWith({ type: "switchTask", botId: "bot-a", threadId: "thread-a2" });
+    expect(container.querySelector("[data-quick-composer], [role=dialog]")).toBeNull();
   });
 });
 

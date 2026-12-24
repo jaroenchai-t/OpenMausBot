@@ -28,7 +28,9 @@ function harness(start = START, file = folder(), more: Partial<RoutineManagerOpt
   const options: RoutineManagerOptions = {
     file, now: () => now, botState: () => bot, createTask: () => ({ threadId: `thread-${++task}` }),
     startTurn: async (_botId, threadId, prompt) => { started.push(threadId); prompts.push(prompt); },
-    interruptTurn: async () => {}, onRunFailed: (run) => failed.push(run), turnLive: () => live, ...more,
+    interruptTurn: async () => {}, onRunFailed: (run) => failed.push(run),
+    // The fake turn is the working run's: an ended run's conversation is idle here.
+    turnLive: (run) => (run.status === "running" || run.status === "waiting" ? live : false), ...more,
   };
   const h = {
     file, options, started, prompts, failed, manager: new RoutineManager(options),
@@ -654,7 +656,7 @@ describe("the files", () => {
     h.done("thread-1");
     h.manager.close();
     const saved = JSON.parse(readFileSync(h.file, "utf8")) as Record<string, unknown> & { routines: Array<Record<string, unknown>>; runs: RoutineRun[] };
-    expect(Object.keys(saved).sort()).toEqual(["frozenResultsCleared", "routineRequestReceipts", "routines", "runs", "version", "webhookRunReceipts"]);
+    expect(Object.keys(saved).sort()).toEqual(["frozenResultsCleared", "oneConversationDefaulted", "routineRequestReceipts", "routines", "runs", "version", "webhookRunReceipts"]);
     expect(saved).toMatchObject({ version: 1, routines: [{ enabled: true, nextRunAt: START + 2 * HOUR }], runs: [{ status: "completed", scheduledFor: START + HOUR }] });
 
     // The earlier version runs the next occurrence and saves routines.json, knowing nothing of the ledger.

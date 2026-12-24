@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   activeBotsFirst,
+  departmentsIn,
   BOT_CHATS_SECTION_ID,
   BOTS_SECTION_ID,
   CHANNELS_SECTION_ID,
@@ -22,12 +23,14 @@ import {
   simpleOrderedSections,
   simpleSidebarSections,
   sectionsInUse,
+  tilePinned,
   sidebarBotRows,
   nextUnreadHold,
   unreadBotsApart,
   unreadSinceByBot,
   userSectionId,
   userSectionName,
+  withDepartmentOrder,
   withPrimaryTile,
   withUnreadSection,
 } from "./sidebar-layout";
@@ -317,6 +320,31 @@ describe("the primary tile", () => {
     expect(tiled.unsectionedBots.map((candidate) => candidate.id)).toEqual(["bea"]);
   });
 
+  it("makes an unpinned Chief of Staff a normal row, first in the bot list, with no tile", () => {
+    const parts = partitionSidebarBots([bot("atlas", { pinned: true }), bot("bea"), bot("chief", { chiefOfStaff: true, pinned: false })], { universalPins: true });
+    const tiled = withPrimaryTile(parts, undefined);
+    expect(tiled.primary).toBeNull();
+    expect(tiled.unsectionedChief).toBeNull();
+    expect(tiled.pinnedBots.map((candidate) => candidate.id)).toEqual(["atlas"]);
+    expect(tiled.unsectionedBots.map((candidate) => candidate.id)).toEqual(["chief", "bea"]);
+  });
+
+  it("leaves the person's MausBot in the list when they unpin their Chief of Staff", () => {
+    const parts = partitionSidebarBots([bot("chief", { chiefOfStaff: true, pinned: false }), bot("mausbot"), bot("bea")], { universalPins: true });
+    const tiled = withPrimaryTile(parts, "mausbot");
+    expect(tiled.primary).toBeNull();
+    expect(tiled.unsectionedBots.map((candidate) => candidate.id)).toEqual(["chief", "mausbot", "bea"]);
+  });
+
+  it("counts the main tile's bot as pinned, so its menu offers Unpin, and the main Chief until it is unpinned", () => {
+    expect(tilePinned({ id: "mausbot" }, "mausbot")).toBe(true);
+    expect(tilePinned({ id: "mausbot", pinned: false })).toBe(false);
+    expect(tilePinned({ id: "bea" }, "mausbot")).toBe(false);
+    expect(tilePinned({ id: "chief", chiefOfStaff: true })).toBe(true);
+    expect(tilePinned({ id: "chief", chiefOfStaff: true, pinned: false })).toBe(false);
+    expect(tilePinned({ id: "lead", chiefOfStaff: true, section: "Work" })).toBe(false);
+  });
+
   it("falls back to the person's MausBot, and leaves a department's Chief in its department", () => {
     const parts = partitionSidebarBots([bot("lead", { chiefOfStaff: true, section: "Work" }), bot("mausbot"), bot("bea")]);
     const tiled = withPrimaryTile(parts, "mausbot");
@@ -459,5 +487,13 @@ describe("the unread section", () => {
     expect(withUnreadSection([], true)).toEqual([UNREAD_SECTION_ID]);
     expect(withUnreadSection([BOTS_SECTION_ID], false)).toEqual([BOTS_SECTION_ID]);
     expect(sidebarSectionLabel(UNREAD_SECTION_ID)).toBe("Unread");
+  });
+});
+
+describe("the workspace's department order", () => {
+  it("fills the places departments hold with the workspace's order and leaves the rest alone", () => {
+    const ids = [userSectionId("Ops"), BOTS_SECTION_ID, userSectionId("Sales"), userSectionId("Local only")];
+    expect(withDepartmentOrder(ids, ["Sales", "Gone", "Ops"])).toEqual([userSectionId("Sales"), BOTS_SECTION_ID, userSectionId("Ops"), userSectionId("Local only")]);
+    expect(departmentsIn(ids)).toEqual(["Ops", "Sales", "Local only"]);
   });
 });

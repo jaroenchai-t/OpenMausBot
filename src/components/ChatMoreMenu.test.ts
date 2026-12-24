@@ -1,9 +1,12 @@
+import type { InboxRow } from "../../shared/inbox";
+import { doneInboxRow, setInboxView } from "@/state/inbox";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Task } from "@/state/store";
 import type { SidebarMenuItem } from "./SidebarPopoverMenu";
 
+vi.mock("@/state/inbox", async (original) => ({ ...await original<typeof import("@/state/inbox")>(), doneInboxRow: vi.fn() }));
 const fixture = vi.hoisted(() => {
   vi.stubGlobal("window", {});
   return {
@@ -16,6 +19,7 @@ const fixture = vi.hoisted(() => {
     find: vi.fn(),
     team: false,
     open: vi.fn(),
+    ownerOrAdmin: null as boolean | null,
   };
 });
 vi.mock("@/state/store", async (importOriginal) => {
@@ -26,6 +30,7 @@ vi.mock("./conversation-share/conversation-share", async (importOriginal) => ({
   ...await importOriginal<typeof import("./conversation-share/conversation-share")>(),
   openConversationDialog: fixture.open,
 }));
+vi.mock("@/lib/use-owner-or-admin", () => ({ useOwnerOrAdmin: () => fixture.ownerOrAdmin }));
 vi.mock("@/lib/interface-mode", () => ({ useAdvancedMode: () => fixture.advanced, setAdvancedMode: vi.fn() }));
 vi.mock("@/lib/thread-preferences", () => ({ useShowThreads: () => fixture.advanced && fixture.threadsChosen }));
 vi.mock("@/lib/chat-find", async (importOriginal) => ({
@@ -42,7 +47,7 @@ vi.mock("./SidebarPopoverMenu", async (importOriginal) => ({
   },
 }));
 
-const { ChatMoreMenu, ChatHeaderMenu, ChatShareMenu } = await import("./ChatMoreMenu");
+const { ChatMoreMenu, ChatHeaderMenu } = await import("./ChatMoreMenu");
 const { rememberLimits } = await import("@/lib/limit-resets");
 afterAll(() => vi.unstubAllGlobals());
 
@@ -74,6 +79,7 @@ beforeEach(() => {
   fixture.threadsChosen = true;
   fixture.inspectorOpen = false;
   fixture.team = false;
+  fixture.ownerOrAdmin = null;
   fixture.open.mockClear();
   fixture.dispatch.mockClear();
   fixture.find.mockClear();
@@ -92,7 +98,7 @@ describe("ChatMoreMenu, the round ⋯ for the bot panel", () => {
 
   it("offers threads in Simple mode, and Usage and the Inspector unlocked", () => {
     const menu = menuOf(createElement(ChatMoreMenu, { bot }));
-    expect(keys(menu.items)).toEqual(["find", "new-thread", "threads", "start-fresh", "as-template", "copy", "download", "activity", "inspector"]);
+    expect(keys(menu.items)).toEqual(["find", "new-thread", "threads", "start-fresh", "pin-thread", "publish", "copy", "download", "activity", "inspector"]);
     for (const item of menu.items) {
       expect(item.disabled, item.key).toBeFalsy();
       expect(item.heading ?? "", item.key).not.toBe("In Advanced mode");
@@ -115,6 +121,11 @@ describe("ChatMoreMenu, the round ⋯ for the bot panel", () => {
     expect(menuOf(createElement(ChatMoreMenu, { bot: fresh })).items.find((one) => one.key === "start-fresh")!.disabled).toBe(true);
   });
 
+  it("does not start fresh while a thread switch is pending", () => {
+    const item = menuOf(createElement(ChatMoreMenu, { bot: { ...bot, switchingTo: "other" } })).items.find((one) => one.key === "start-fresh")!;
+    expect(item.disabled).toBe(true);
+  });
+
   it("starts a new thread with the bot and displays the platform shortcut hint", () => {
     const win = globalThis.window as { ogb?: { platform?: string } };
     try {
@@ -127,6 +138,22 @@ describe("ChatMoreMenu, the round ⋯ for the bot panel", () => {
     } finally {
       delete win.ogb;
     }
+  });
+
+  it("shows the platform Start fresh chord beside the menu item", () => {
+    const win = globalThis.window as { ogb?: { platform?: string } };
+    try {
+      for (const [platform, expected] of [["darwin", "⌘ ⇧ K"], ["win32", "Ctrl Shift K"]] as const) {
+        win.ogb = { platform };
+        const item = menuOf(createElement(ChatMoreMenu, { bot })).items.find((one) => one.key === "start-fresh")!;
+        expect(renderToStaticMarkup(createElement("div", null, item.trailing))).toContain(expected);
+      }
+    } finally {
+      delete win.ogb;
+    }
+  });
+
+  it("starts a new thread with the bot", () => {
     const menu = menuOf(createElement(ChatMoreMenu, { bot }));
     menu.items.find((item) => item.key === "new-thread")!.onSelect();
     expect(fixture.dispatch).toHaveBeenCalledWith({ type: "newTask", botId: "pepper" });
@@ -154,7 +181,7 @@ describe("ChatMoreMenu, the round ⋯ for the bot panel", () => {
 
   it("leaves All threads out while the bot has one thread", () => {
     const single = { ...bot, threadId: "main", tasks: [task("main", "Our chat", 1), task("routine", "Morning digest", 5, { routineRunId: "run-1" })] };
-    expect(keys(menuOf(createElement(ChatMoreMenu, { bot: single })).items)).toEqual(["find", "new-thread", "start-fresh", "as-template", "copy", "download", "activity", "inspector"]);
+    expect(keys(menuOf(createElement(ChatMoreMenu, { bot: single })).items)).toEqual(["find", "new-thread", "start-fresh", "pin-thread", "publish", "copy", "download", "activity", "inspector"]);
     expect(keys(menuOf(createElement(ChatMoreMenu, { bot: { ...bot, tasks: undefined } })).items)).not.toContain("threads");
   });
 
@@ -202,18 +229,11 @@ describe("the phone header's ⋯", () => {
   });
 });
 
-describe("ChatShareMenu, the bot panel's Share", () => {
-  it("shares the bot as a template, or copies or downloads the conversation, in those words", () => {
-    const menu = menuOf(createElement(ChatShareMenu, { bot, className: "" }));
-    expect(menu.items.map((item) => [item.key, item.label])).toEqual([["as-template", "Share as template"], ["copy", "Copy conversation"], ["download", "Download conversation"]]);
-  });
-});
-
 describe("ChatHeaderMenu, Advanced mode's header ⋯", () => {
   it("keeps main's items, trigger and hover menu below the header", () => {
     fixture.advanced = true;
     const menu = menuOf(createElement(ChatHeaderMenu, { bot }));
-    expect(keys(menu.items)).toEqual(["find", "start-fresh", "as-template", "copy", "download", "activity", "inspector"]);
+    expect(keys(menu.items)).toEqual(["find", "start-fresh", "pin-thread", "publish", "copy", "download", "activity", "inspector"]);
     expect(menu.items.find((item) => item.key === "inspector")).toMatchObject({ separatorBefore: true });
     expect(menu.items.every((item) => !item.disabled && item.heading !== "In Advanced mode")).toBe(true);
     expect(menu).toMatchObject({ placement: "below", openOnHover: true });
@@ -231,6 +251,80 @@ describe("ChatHeaderMenu, Advanced mode's header ⋯", () => {
     const items = menuOf(createElement(ChatHeaderMenu, { bot })).items;
     expect(keys(items)).toEqual(expect.arrayContaining(["new-thread", "threads"]));
     expect(items.find((item) => item.key === "threads")!.submenu).toHaveLength(3);
+  });
+});
+
+describe("Set as main thread, for the conversation on screen", () => {
+  const withSide = (extra: Partial<Task>): Bot => ({ ...bot, tasks: bot.tasks!.map((each) => (each.threadId === "side" ? { ...each, ...extra } : each)) });
+  const setMain = (item: Bot, menu: typeof ChatMoreMenu | typeof ChatHeaderMenu = ChatHeaderMenu) =>
+    menuOf(createElement(menu, { bot: item })).items.find((one) => one.key === "set-main");
+
+  it("makes the open conversation the bot's main thread, in Simple and Advanced", () => {
+    fixture.ownerOrAdmin = true;
+    for (const advanced of [false, true]) {
+      fixture.advanced = advanced;
+      fixture.dispatch.mockClear();
+      const item = setMain(bot, ChatMoreMenu)!;
+      expect(item).toMatchObject({ label: "Set as main thread", disabled: false });
+      item.onSelect();
+      expect(fixture.dispatch).toHaveBeenCalledWith({ type: "updateBot", botId: "pepper", patch: { mainThreadChoice: "side" } });
+    }
+  });
+
+  it("stays shown but off on the main thread, saying why", () => {
+    fixture.ownerOrAdmin = true;
+    expect(setMain({ ...bot, mainThreadId: "side" })).toMatchObject({ disabled: true, title: "This is already the main thread" });
+  });
+
+  it("is left out for automation runs, private, archived and bot-opened threads, and for a blank new chat", () => {
+    fixture.ownerOrAdmin = true;
+    expect(setMain(withSide({ routineRunId: "run-2" }))).toBeUndefined();
+    expect(setMain(withSide({ private: true }))).toBeUndefined();
+    expect(setMain(withSide({ archivedAt: 1 }))).toBeUndefined();
+    expect(setMain(withSide({ openedBy: { botId: "scout", name: "Scout", at: 1 } }))).toBeUndefined();
+    expect(setMain({ ...bot, threadId: "not-saved-yet" })).toBeUndefined();
+  });
+
+  it("is only for the owner or an admin, as the sidebar's item is", () => {
+    for (const allowed of [false, null]) {
+      fixture.ownerOrAdmin = allowed;
+      expect(setMain(bot)).toBeUndefined();
+    }
+  });
+});
+
+describe("Pin thread, for the conversation on screen", () => {
+  const withSide = (extra: Partial<Task>): Bot => ({ ...bot, tasks: bot.tasks!.map((each) => (each.threadId === "side" ? { ...each, ...extra } : each)) });
+  const pinItem = (item: Bot, menu: typeof ChatMoreMenu | typeof ChatHeaderMenu = ChatHeaderMenu) =>
+    menuOf(createElement(menu, { bot: item })).items.find((one) => one.key === "pin-thread");
+
+  it("pins the open conversation, in Simple and Advanced", () => {
+    for (const advanced of [false, true]) {
+      fixture.advanced = advanced;
+      fixture.dispatch.mockClear();
+      const item = pinItem(bot, ChatMoreMenu)!;
+      expect(item.label).toBe("Pin thread");
+      item.onSelect();
+      expect(fixture.dispatch).toHaveBeenCalledWith({ type: "updateTask", botId: "pepper", threadId: "side", patch: { pinned: true } });
+    }
+  });
+
+  it("unpins it when it is already pinned", () => {
+    fixture.dispatch.mockClear();
+    const item = pinItem(withSide({ pinned: true }))!;
+    expect(item.label).toBe("Unpin thread");
+    item.onSelect();
+    expect(fixture.dispatch).toHaveBeenCalledWith({ type: "updateTask", botId: "pepper", threadId: "side", patch: { pinned: false } });
+  });
+
+  it("is left out for a blank new chat, and for a view-only person", () => {
+    expect(pinItem({ ...bot, threadId: "not-saved-yet" })).toBeUndefined();
+    expect(pinItem({ ...bot, yourAccess: "view" } as Bot)).toBeUndefined();
+  });
+
+  it("is left out while a switch to another thread is pending, so it cannot pin the thread being left", () => {
+    expect(pinItem({ ...bot, switchingTo: "main" })).toBeUndefined();
+    expect(pinItem({ ...bot, switchingTo: "main" }, ChatMoreMenu)).toBeUndefined();
   });
 });
 
@@ -259,5 +353,76 @@ describe("sharing the conversation on screen, on a team", () => {
 
   it("is not offered off a team", () => {
     expect(shareKeys(withSide({ private: true }))).toEqual([]);
+  });
+});
+
+describe("Publish's choices", () => {
+  const choices = () => menuOf(createElement(ChatMoreMenu, { bot })).items.find((item) => item.key === "publish")!.submenu!.map((item) => item.key);
+  afterAll(() => { (window as { ogb?: unknown }).ogb = undefined; });
+
+  it("offers the team's templates to its admins only, and the repository to no member", () => {
+    fixture.team = true;
+    fixture.ownerOrAdmin = true;
+    expect(choices()).toEqual(["publish:community", "publish:repo", "publish:team", "publish:download"]);
+    fixture.ownerOrAdmin = false;
+    expect(choices()).toEqual(["publish:community", "publish:download"]);
+  });
+
+  it("offers Save folder… on the desktop, not to a remote client", () => {
+    (window as { ogb?: unknown }).ogb = { pickFolder: vi.fn() };
+    expect(choices()).toEqual(["publish:community", "publish:repo", "publish:save", "publish:download"]);
+    (window as { ogb?: unknown }).ogb = { pickFolder: vi.fn(), remoteClient: { active: true } };
+    expect(choices()).toEqual(["publish:community", "publish:repo", "publish:download"]);
+  });
+});
+
+describe("Mark done in the waiting chat", () => {
+  const waiting = { ...bot, tasks: [task("side", "Trip plan", 3, { activity: "waiting-on-you" })] };
+  const origin = { botId: bot.id, threadId: "side", title: "Trip plan" };
+  const row: InboxRow = {
+    id: "report", kind: "ask", tab: "needs-you", text: "Report ready", at: 1, unread: true,
+    from: { botId: bot.id, name: bot.name }, origin,
+  };
+  const show = (...rows: InboxRow[]) => setInboxView({ botId: null, threadId: null, rows, anchor: null });
+  const action = (profile: Bot = waiting) => menuOf(createElement(ChatHeaderMenu, { bot: profile })).items.find(item => item.key === "mark-done");
+  afterEach(() => {
+    setInboxView(null);
+    vi.mocked(doneInboxRow).mockClear();
+  });
+
+  it("marks the matching report done without navigating", () => {
+    show(row, { ...row, id: "other", origin: { ...origin, threadId: "main" } });
+    const item = action();
+    expect(item?.label).toBe("Mark done");
+    item?.onSelect();
+    expect(doneInboxRow).toHaveBeenCalledWith(row);
+    expect(fixture.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("skips idle chats, other owners, settled items, approvals and required replies", () => {
+    expect(action()).toBeUndefined();
+    show(row);
+    expect(action(bot)).toBeUndefined();
+    expect(action({ ...waiting, switchingTo: "main" })).toBeUndefined();
+    for (const patch of [
+      { origin: { ...origin, botId: "other" } }, { origin: { ...origin, threadId: "main" } },
+      { origin: { ...origin, groupId: "room" } }, { tab: "done" }, { replies: true }, { card: { title: "Approve?", subtitle: "Run", options: ["Yes"], requestId: "request", tool: "Bash" } },
+    ] satisfies Partial<InboxRow>[]) {
+      show({ ...row, ...patch });
+      expect(action()).toBeUndefined();
+    }
+  });
+
+  it("does not dismiss a replaced or ambiguous request", () => {
+    show(row);
+    const item = action();
+    expect(item).toBeDefined();
+    const newer = { ...row, id: "new" };
+    show(row, newer);
+    expect(action()).toBeUndefined();
+    item?.onSelect();
+    show(newer);
+    item?.onSelect();
+    expect(doneInboxRow).not.toHaveBeenCalled();
   });
 });

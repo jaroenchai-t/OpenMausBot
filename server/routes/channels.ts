@@ -3,31 +3,39 @@ import { routeRunOwners, type Actor, type RouteRunOwners } from "../host/run-own
 import type { ResolvedSender, RoomTaskCreateResponse, RoomTaskUpdateResponse, RoomUpdateResponse, WireGroup } from "../../shared/wire.ts";
 import { admit } from "../admission.ts";
 import {
+  beginHeldChannelQueueSteer,
   cancelChannelMessage,
+  channelQueueHeld,
   channelQueueItem,
   headChannelGroup,
+  heldChannelQueueItem,
+  heldQueuedChannelMessage,
   holdChannelQueue,
   queueChannelMessage,
   queuedChannelMessage,
+  releaseHeldChannelQueue,
+  reportedQueueFailure,
   resolveHeldReplyTarget,
   restoreHeldChannelQueue,
   settleHeldChannelQueueHead,
+  unrecordedChannelSteer,
+  type ChannelQueueDrainResult,
 } from "../channel-queue.ts";
 import { DATA_DIR, type AppConfig } from "../config.ts";
 import type { ProviderInstance, SteerOutcome } from "../contracts.ts";
-import { cancelledChatFollowup } from "../message-db.ts";
+import { cancelledChatFollowup, chatFollowups, readMessage } from "../message-db.ts";
 import { roomThreadSummaries } from "../message-db-thread-summaries.ts";
-import type { RoomThreadCloser, RoomThreadSummariesResponse } from "../../shared/room-threads.ts";
+import type { RoomThreadCloser, RoomThreadOwner, RoomThreadSummariesResponse } from "../../shared/room-threads.ts";
 import { messageTextRefusal } from "../message-text.ts";
 import { prepareRoomPointed, roomPickBots, type RoomPick } from "../room-pointed.ts";
 import { refusalBody } from "../user-errors.ts";
 import type { PhoneSecretSubmissionRegistry } from "../phone-secret.ts";
 import { personOf, promptWithReply, type PersonName } from "../replies.ts";
-import { clientGroupPatchViolation, requestSource, type RequestAuth } from "../request-auth.ts";
+import { clientGroupPatchViolation, fromPairedDevice, pairedDeviceGroupPatchViolation, requestSource, type RequestAuth } from "../request-auth.ts";
 import type { RoomContextTracker } from "../room-context.ts";
 import { parseConversationTurnTimeout } from "../room-turn-timeout.ts";
 import type { RoutineManager } from "../routines.ts";
-import { acceptedSendMatch, parseSendId, parseStopId, sendFingerprint, StopReceipts, type SendSequencer } from "../send-idempotency.ts";
+import { acceptedSendMatch, parseSendId, parseStopId, sendFingerprint, StopReceipts, taskCreationKey, type SendSequencer } from "../send-idempotency.ts";
 import type { SkillReview } from "../skill-review.ts";
 import { assertWithinBudget } from "../spend.ts";
 import { mentionedBots, type BotRecord, type GroupRecord, type GroupTaskPatch, type Message, type Store } from "../store.ts";
@@ -43,6 +51,7 @@ import { FORK_BUSY, FORK_NO_TEXT, parseForkRequest } from "./fork-request.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 import { sawThread } from "../thread-presence.ts";
 import { readThreadNotifications, type NotificationListed } from "./notifications.ts";
+import { readDepartmentMeta, writeEveryoneRemoved } from "../section-context.ts";
 
 export type MessagePage = { messages: Array<Message | Record<string, unknown>>; hasMore?: boolean; activeLeafId: string | null };
 
@@ -58,6 +67,8 @@ export interface ChannelRouteDeps {
   userName(threadId: string): PersonName;
   /** The desktop app owns this server, so a loopback caller is its owner. */
   desktopManaged: boolean;
+  /** Why no new room thread starts now (an update is restarting this server), or null. */
+  restarting?(): string | null;
   routines(): Pick<RoutineManager, "disableForGroup"> | null;
   broadcast(payload: Record<string, unknown>): void;
   notificationListed: NotificationListed;
@@ -71,6 +82,12 @@ export interface ChannelRouteDeps {
   groupTurnOperations: ReadonlyMap<string, ReadonlySet<{ threadId: string; cancelled: boolean }>>;
   lastReply: Pick<Map<string, string>, "delete">;
   cloudThreadRefusal(auth: RequestAuth, threadId: string): string | null;
+  /** Resolves a thread owner pick against the team's people list when on Team Cloud. */
+  resolveThreadOwner?(input: { id: string; name?: string; email?: string }): RoomThreadOwner | null;
+  /** A Team Cloud: the people who can see a room thread, the only ones who may own it. */
+  threadOwnerChoices?(threadId: string): Array<{ key: string; email: string; name: string }>;
+  /** A Team Cloud: a thread's owner or closed state changed; tells whoever it concerns (team-messages.ts threadChanged). */
+  threadChanged?(actor: ResolvedSender | undefined, threadId: string, before: { owner?: RoomThreadOwner; closedAt?: number }, after: { owner?: RoomThreadOwner; closedAt?: number }): void;
   messageSender(auth: RequestAuth): ResolvedSender | undefined;
   usageTriggerFor(auth: RequestAuth): UsageTrigger;
   publicGroupState(record: GroupRecord): WireGroup;
@@ -111,7 +128,7 @@ export interface ChannelRouteDeps {
   cancelGroupTurnOperations(groupId: string, threadId: string): void;
   /** Whether this bot's live turn in the thread is a job another bot handed it. */
   speakerOnHandedWork(threadId: string, botId: string): boolean;
-  drainQueuedChannelSends(): void;
+  drainQueuedChannelSends(threadId?: string): ChannelQueueDrainResult | undefined;
   clearTurnDigestState(threadId: string): void;
   closeOpenApprovals(threadId: string): void;
   revokeInternalCapabilitiesForThread(threadId: string): void;
@@ -195,7 +212,16 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       }
       const request = createGroupTaskRequestSchema.safeParse(body);
       if (!request.success) return json(res, 400, { error: "title must be text" });
-      const task = store.createGroupTask(group.id, request.data.title, request.data.activate !== false);
+      const creationKey = taskCreationKey(body.sendId, group.id, auth, actorKey);
+      const existing = creationKey && store.groupTasks(group.id).find(task => task.creationKey === creationKey);
+      if (existing) {
+        const refusal = cloudThreadRefusal(auth, existing.threadId);
+        if (refusal) return json(res, 403, { error: refusal });
+        return json(res, 200, { group: own(groupWithThread(group)), task: existing } satisfies RoomTaskCreateResponse);
+      }
+      const restarting = deps.restarting?.();
+      if (restarting) return json(res, 409, { error: restarting, code: "restarting" });
+      const task = store.createGroupTask(group.id, request.data.title, request.data.activate !== false, creationKey);
       if (!task) return json(res, 500, { error: "couldn't create that task" });
       // Who opened it decides who may answer its cards on a shared workspace.
       if (auth.kind === "session") threadStarters.set(task.threadId, actorKey(auth));
@@ -233,6 +259,13 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       return json(res, 200, { group: own(groupWithThread(result.group)), deleted: result.deleted, refused });
     }
 
+    m = path.match(/^\/api\/groups\/([\w-]+)\/tasks\/([\w-]+)\/owners$/);
+    if (m && method === "GET") {
+      const group = store.group(m[1]);
+      if (!group || group.dm || !store.groupTaskByThread(group.id, m[2])) return json(res, 404, { error: "no such channel task" });
+      return json(res, 200, { people: (deps.threadOwnerChoices?.(m[2]) ?? []).map(({ email, name }) => ({ email, name })) });
+    }
+
     m = path.match(/^\/api\/groups\/([\w-]+)\/tasks\/([\w-]+)$/);
     if (m && method === "POST") {
       const group = store.group(m[1]);
@@ -266,41 +299,67 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return json(res, 400, { error: "body must be a JSON object" });
       }
-      const allowed = new Set(["title", "pinned", "turnTimeoutMinutes", "archivedAt", "closed"]);
+      const allowed = new Set(["title", "pinned", "turnTimeoutMinutes", "archivedAt", "closed", "owner", "pinnedMessageId"]);
       if (Object.keys(body).some((key) => !allowed.has(key))) return json(res, 400, { error: "unsupported channel thread setting" });
       const existing = store.groupTaskByThread(group.id, m[2]);
-      if (!existing) return json(res, 404, { error: "no such channel task" });
+      if (!existing || (deps.threadShown && !deps.threadShown(auth, m[2]))) return json(res, 404, { error: "no such channel task" });
       const pinning = body.pinned !== undefined;
       const renaming = body.title !== undefined;
       const limiting = Object.prototype.hasOwnProperty.call(body, "turnTimeoutMinutes");
       const archiving = body.archivedAt !== undefined;
       const closing = body.closed !== undefined;
-      if (!pinning && !renaming && !limiting && !archiving && !closing) return json(res, 400, { error: "unsupported channel thread setting" });
+      const owning = Object.prototype.hasOwnProperty.call(body, "owner");
+      const pinningMessage = Object.prototype.hasOwnProperty.call(body, "pinnedMessageId");
+      if (!pinning && !renaming && !limiting && !archiving && !closing && !owning && !pinningMessage) return json(res, 400, { error: "unsupported channel thread setting" });
       if (closing && typeof body.closed !== "boolean") return json(res, 400, { error: "closed must be true or false" });
       if (pinning && typeof body.pinned !== "boolean") return json(res, 400, { error: "pinned must be a boolean" });
       if (renaming && typeof body.title !== "string") return json(res, 400, { error: "title must be a string" });
+      if (pinningMessage && body.pinnedMessageId !== null && body.pinnedMessageId !== "" && (typeof body.pinnedMessageId !== "string" || readMessage(m[2], body.pinnedMessageId) === null)) {
+        return json(res, 400, { error: "pinnedMessageId must belong to this thread" });
+      }
       if (archiving && body.archivedAt !== null && !(typeof body.archivedAt === "number" && Number.isFinite(body.archivedAt) && body.archivedAt >= 0)) {
         return json(res, 400, { error: "archivedAt must be a timestamp, or null to unarchive" });
       }
+      let resolvedOwner: RoomThreadOwner | null | undefined;
+      if (owning) {
+        if (body.owner === null) {
+          resolvedOwner = null;
+        } else if (body.owner && typeof body.owner === "object" && !Array.isArray(body.owner)) {
+          const raw = body.owner as Record<string, unknown>;
+          const id = typeof raw.id === "string" ? raw.id.trim().slice(0, 128) : "";
+          const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 120) : "";
+          const email = typeof raw.email === "string" ? raw.email.trim().slice(0, 254) : undefined;
+          if (!id) return json(res, 400, { error: "owner.id must be a non-empty string" });
+          const checked = deps.resolveThreadOwner ? deps.resolveThreadOwner({ id, name: name || undefined, email }) : (name ? { id, name, ...(email ? { email } : {}) } : null);
+          if (!checked) return json(res, 400, { error: "unknown thread owner" });
+          const choices = deps.threadOwnerChoices?.(m[2]);
+          if (choices && !choices.some((one) => one.key === checked.id)) return json(res, 400, { error: `${checked.name} can't see this thread, so they can't own it. Pick someone who can.` });
+          resolvedOwner = checked;
+        } else {
+          return json(res, 400, { error: "owner must be an object or null" });
+        }
+      }
       const parsedLimit = limiting ? parseConversationTurnTimeout(body.turnTimeoutMinutes) : null;
       if (parsedLimit && !parsedLimit.ok) return json(res, 400, { error: parsedLimit.error });
-      // Echoing the current title is not a rename: newer clients send it so an older server keeps the title.
-      const titleChange = renaming && body.title !== existing.title;
+      // Older clients echo the title with a pin or unpin request.
+      const titleChange = renaming && (!pinning || body.title !== existing.title);
       const notYours = titleChange ? cloudThreadRefusal(auth, m[2]) : null;
       if (notYours) return json(res, 403, { error: notYours });
-      if (titleChange && groupThreadIsWorking(group.id, m[2])) {
-        return json(res, 409, { error: "this task is running — stop it first" });
-      }
+      // A rename may land mid-turn: the turn's automatic titles skip a title a person chose.
       const patch: GroupTaskPatch = {
         ...(parsedLimit?.ok ? { turnTimeoutMinutes: parsedLimit.minutes } : {}),
         ...(pinning ? { pinned: body.pinned === true } : {}),
+        ...(pinningMessage ? { pinnedMessageId: body.pinnedMessageId === null || body.pinnedMessageId === "" ? null : body.pinnedMessageId as string } : {}),
         ...(archiving ? { archivedAt: body.archivedAt as number | null } : {}),
         ...(titleChange ? { title: body.title } : {}),
         // Anyone who may post in the room may close or reopen any of its threads; who did comes from the session, never the body.
         ...(closing && body.closed !== (existing.closedAt !== undefined) ? { closed: body.closed ? { at: Date.now(), by: personCloser(auth, m[2]) } : null } : {}),
+        ...(owning ? { owner: resolvedOwner } : {}),
       };
+      const before = { ...(existing.owner ? { owner: existing.owner } : {}), ...(existing.closedAt !== undefined ? { closedAt: existing.closedAt } : {}) };
       const task = Object.keys(patch).length ? store.patchGroupTask(group.id, m[2], patch) : existing;
       if (!task) return json(res, 404, { error: "no such channel task" });
+      if (Object.keys(patch).length) deps.threadChanged?.(messageSender(auth), m[2], before, { ...(task.owner ? { owner: task.owner } : {}), ...(task.closedAt !== undefined ? { closedAt: task.closedAt } : {}) });
       return json(res, 200, { task } satisfies RoomTaskUpdateResponse);
     }
     if (m && method === "DELETE") {
@@ -321,6 +380,8 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
         const field = clientGroupPatchViolation(body);
         if (field) return json(res, 403, { error: `forbidden: this session may rename or mark a room, not change "${field}" (needs the admin scope)` });
       }
+      const pairedField = fromPairedDevice(req, auth) ? pairedDeviceGroupPatchViolation(body) : null;
+      if (pairedField) return json(res, 403, { error: `"${pairedField}" is changed on your computer` });
       const renamed = store.group(m[1]);
       if (renamed && body && typeof body === "object" &&
         ((body.name !== undefined && body.name !== renamed.name) || (body.bulletin !== undefined && body.bulletin !== (renamed.bulletin ?? "")))) {
@@ -397,8 +458,16 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
         skillReview.dropThread(threadId);
       }
       routines!.disableForGroup(group.id);
-      store.deleteGroup(group.id);
+      // Deleting "Everyone" is the team's choice: record it before the room goes, so a failed write leaves the room in place to retry.
+      const markedRemoved = group.defaultKind === "team" && !group.dm && writeEveryoneRemoved(true);
+      try {
+        store.deleteGroup(group.id);
+      } catch (error) {
+        if (markedRemoved) writeEveryoneRemoved(false);
+        throw error;
+      }
       rejectDeletedThreadSkillStages(stagedSkillCleanups);
+      if (markedRemoved) broadcast({ kind: "departmentMeta", departmentMeta: readDepartmentMeta() });
       return json(res, 200, { ok: true });
     }
     m = path.match(/^\/api\/groups\/([\w-]+)\/messages$/);
@@ -471,7 +540,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
             if (accepted.kind === "match") {
               return { ok: true as const, threadId, message: accepted.message };
             }
-            const queued = queuedChannelMessage(group.id, threadId, sendId);
+            const queued = queuedChannelMessage(group.id, threadId, sendId) ?? heldQueuedChannelMessage(group.id, threadId, sendId);
             if (queued) {
               if (
                 (queued.text !== text && queued.text !== deps.boardAddressed?.(group.id, threadId, text)) ||
@@ -480,7 +549,10 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
               ) {
                 throw Object.assign(new Error("sendId already belongs to another message"), { status: 409 });
               }
-              return { ok: true as const, queued: true as const, queueId: queued.id, threadId };
+              return { ok: true as const, queued: true as const, queueId: queued.id, threadId, at: queued.queuedAt };
+            }
+            if (unrecordedChannelSteer(group.id, threadId, { sendId })) {
+              throw Object.assign(new Error("this message reached the running turn but could not be recorded; review the result before sending it again"), { status: 409 });
             }
           }
           const current = store.group(group.id);
@@ -508,7 +580,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
           if (channelMode === "chat" && !owners.stopRefusal(auth, threadId)) applyRoomHoldsFromMessage(current.id, text, mentions);
           const board = channelMode === "chat" && !via && (trigger.kind === "user" || trigger.kind === "owner") ? deps.boardReply?.(current.id, threadId, text) ?? null : null;
           const lineText = board?.text ?? text, lineMentions = board ? [...new Set([...(mentions ?? []), board.botId])] : mentions;
-          const threadWorking = groupThreadIsWorking(current.id, threadId);
+          const threadWorking = groupThreadIsWorking(current.id, threadId) || channelQueueHeld(current.id, threadId);
           const decision = admit("room", {}, { roomWorking: threadWorking, threadWorking });
           if (decision.action === "queue") {
             const queued = queueChannelMessage(current.id, threadId, lineText, {
@@ -522,7 +594,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
               ...(pick ? { pointed: pick } : {}),
             });
             board?.resume();
-            return { ok: true as const, queued: true as const, queueId: queued.id, threadId };
+            return { ok: true as const, queued: true as const, queueId: queued.id, threadId, at: queued.queuedAt };
           }
           const message = startGroupTurn(current.id, lineText, replyTo, sendId, channelMode, undefined, { via, sender: messageSender(auth), trigger, threadId, mentions: lineMentions, ...(pick ? { pointed: pick } : {}) });
           board?.resume();
@@ -547,6 +619,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
     // Steers the queued head into the running room turn without interrupting it; a driver that cannot steer keeps the queue.
     m = path.match(/^\/api\/groups\/([\w-]+)\/queue\/([\w-]+)\/steer$/);
     if (m && method === "POST") {
+      const queueId = m[2];
       const body = await readBody(req);
       if (body !== null && (typeof body !== "object" || Array.isArray(body))) {
         return json(res, 400, { error: "body must be a JSON object" });
@@ -555,6 +628,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       if (threadId !== undefined && !/^[\w-]+$/.test(threadId)) {
         return json(res, 400, { error: "threadId must be a task id" });
       }
+      const force = body?.force === true;
       const group = store.group(m[1]);
       if (!group) return json(res, 404, { error: "no such room" });
       const targetThreadId = threadId ?? group.threadId;
@@ -572,109 +646,219 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       const speaker = speakerBotId ? store.bot(speakerBotId) : undefined;
       const instance = speaker ? runningTurnInstance(speaker, targetThreadId) : undefined;
       // Hold the queue atomically: the room's settle drains it or this request steers its head, never both.
-      const held = holdChannelQueue(current.id, targetThreadId, m[2]);
-      if (!held) return json(res, 404, { error: "no such queued message" });
-      const headGroup = headChannelGroup(held.items);
-      const [head] = headGroup;
-      const waitsItsTurn = owners.joinRefusal(auth, targetThreadId, headGroup.map((item) => item.sender));
-      if (waitsItsTurn) {
-        restoreHeldChannelQueue(held);
-        return json(res, 403, { error: waitsItsTurn, code: "waits_its_turn" });
+      const held = holdChannelQueue(current.id, targetThreadId, queueId);
+      if (!held) {
+        const inFlight = heldChannelQueueItem(current.id, targetThreadId, queueId);
+        if (inFlight) {
+          const waitsItsTurn = owners.joinRefusal(auth, targetThreadId, [inFlight.item.sender]);
+          if (waitsItsTurn) return json(res, 403, { error: waitsItsTurn, code: "waits_its_turn" });
+          return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, blockedBy: inFlight.head ? "pending" : "ahead" });
+        }
+        const waiting = channelQueueItem(current.id, queueId);
+        if (waiting && waiting.threadId === targetThreadId) {
+          const waitsItsTurn = owners.joinRefusal(auth, targetThreadId, [waiting.item.sender]);
+          if (waitsItsTurn) return json(res, 403, { error: waitsItsTurn, code: "waits_its_turn" });
+          return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, blockedBy: "ahead" });
+        }
+        const unrecorded = unrecordedChannelSteer(current.id, targetThreadId, { queueId });
+        if (unrecorded) {
+          const waitsItsTurn = owners.joinRefusal(auth, targetThreadId, [unrecorded.sender]);
+          if (waitsItsTurn) return json(res, 403, { error: waitsItsTurn, code: "waits_its_turn" });
+          return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, blockedBy: "interrupted" });
+        }
+        const messages = store.messagesFor(targetThreadId);
+        const storedLine = messages.find((message) => message.role === "user" && message.queueId === queueId);
+        if (storedLine) {
+          if (storedLine.steerUnconfirmed) {
+            return json(res, 200, {
+              ok: true,
+              steered: false,
+              unconfirmed: true,
+              threadId: targetThreadId,
+              messages: [storedLine],
+              queueIds: [queueId],
+            });
+          }
+          const preserved = reportedQueueFailure(messages, queueId)
+            || messages.some((message) => message.kind === "activity" && message.queueId === queueId)
+            || chatFollowups("channel").some((row) => row.id === queueId && row.status === "interrupted");
+          if (preserved) return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, blockedBy: "interrupted" });
+          return json(res, 200, { ok: true, threadId: targetThreadId });
+        }
+        return json(res, 404, { error: "no such queued message" });
       }
-      const steerInput = extractSteerImages(headGroup.map((item) => item.text));
-      const members = current.memberIds.map((id) => store.bot(id)).filter((bot): bot is BotRecord => Boolean(bot));
-      const mentioned = [...new Set(headGroup.flatMap((item) => mentionedBots(item.text, members, item.mentions ?? []).map((bot) => bot.id)))];
-      const decision = admit("room-steer", {
-        speakerPresent: Boolean(speaker),
-        speakerAddressed: !speaker || steerMeantForSpeaker({
-          speakerId: speaker.id,
-          mentioned,
-          leadId: roomLeadId(current.defaultResponder),
-          speakerOnHandedWork: speakerOnHandedWork(targetThreadId, speaker.id),
-        }),
-        engineCanSteer: Boolean(instance?.adapter.capabilities.queueing && instance.adapter.steer),
-        carriesImages: !steerInput || steerInput.images.length > 0,
-        engineCanSteerImages: Boolean(steerInput) && engineSteersImages(instance),
-        isQueueHead: Boolean(head && head.id === m[2]),
-      });
-      if (decision.action === "refuse") {
-        restoreHeldChannelQueue(held);
-        return json(res, 409, { error: "only the first queued message can steer" });
-      }
-      if (decision.action === "queue" || !steerInput || headGroup.some((item) => item.pointed)) {
-        restoreHeldChannelQueue(held);
-        return json(res, 200, {
-          ok: true,
-          queued: true,
-          threadId: targetThreadId,
-          ...(decision.action === "queue" && decision.blockedBy ? { blockedBy: decision.blockedBy } : {}),
-        });
-      }
-      const replyTo = resolveHeldReplyTarget(held, resolveReplyTarget);
-      const speakerName = deps.userName(targetThreadId);
-      let foldedPrompt: string;
       try {
-        foldedPrompt = headGroup
-          .map((item, index) =>
-            promptWithReply(
-              steerInput.texts[index] ?? item.text,
-              index === 0
-                ? replyTo
-                : item.replyToId
-                  ? resolveReplyTarget(targetThreadId, item.replyToId)
-                  : undefined,
-              speakerName,
-            ),
-          )
-          .join("\n\n");
-      } catch (error) {
-        restoreHeldChannelQueue(held);
-        throw error;
-      }
-      const steered: SteerOutcome = instance?.adapter.steer
-        ? await (steerInput.images.length > 0
-            ? instance.adapter.steer(targetThreadId, foldedPrompt, steerInput.images)
-            : instance.adapter.steer(targetThreadId, foldedPrompt))
-            .catch((): SteerOutcome => "indeterminate")
-        : "refused";
-      // The steer awaited adapter work: re-read every ownership invariant before writing anything.
-      const after = store.group(current.id);
-      const afterSpeakerBotId = after
-        ? groupSpeakers.get(targetThreadId)?.botId ??
-          (targetThreadId === after.threadId ? after.busyBotId : undefined)
-        : undefined;
-      // "indeterminate" never restores: the words may already be in the live turn, and a replay would run them twice.
-      const delivered = steered !== "refused";
-      if (after && delivered && (steered === "indeterminate" || afterSpeakerBotId === speakerBotId)) {
-        const messages = headGroup.map((item) => store.appendMessage(targetThreadId, {
-          role: "user",
-          kind: "text",
-          text: item.text,
-          replyToId: item.replyToId,
-          sendId: item.sendId,
-          channelMode: item.mode,
-          queueId: item.id,
-          via: item.via,
-          steered: true,
-          sender: item.sender,
-        }));
-        settleHeldChannelQueueHead(held);
-        return json(res, 200, {
-          ok: true,
-          steered: true,
-          threadId: targetThreadId,
-          messages,
-          queueIds: headGroup.map((item) => item.id),
+        const headGroup = headChannelGroup(held.items);
+        const [head] = headGroup;
+        const waitsItsTurn = owners.joinRefusal(auth, targetThreadId, headGroup.map((item) => item.sender));
+        if (waitsItsTurn) {
+          restoreHeldChannelQueue(held);
+          return json(res, 403, { error: waitsItsTurn, code: "waits_its_turn" });
+        }
+        const members = current.memberIds.map((id) => store.bot(id)).filter((bot): bot is BotRecord => Boolean(bot));
+        const leadId = roomLeadId(current.defaultResponder);
+        const onHandedWork = speaker ? speakerOnHandedWork(targetThreadId, speaker.id) : false;
+        const addressed = headGroup.map((item) => {
+          if (!speaker) return true;
+          const mentioned = mentionedBots(item.text, members, item.mentions ?? []).map((bot) => bot.id);
+          return steerMeantForSpeaker({
+            speakerId: speaker.id,
+            mentioned,
+            leadId,
+            speakerOnHandedWork: onHandedWork,
+            force,
+          });
         });
+        let prefixLength = 0;
+        while (prefixLength < headGroup.length && addressed[prefixLength]) prefixLength += 1;
+        const pointedIndex = headGroup.findIndex((item) => item.pointed);
+        const steerCount = pointedIndex >= 0 ? Math.min(prefixLength, pointedIndex) : prefixLength;
+        const steerGroup = headGroup.slice(0, steerCount);
+        const admissionGroup = steerGroup.length > 0 ? steerGroup : headGroup.slice(0, 1);
+        const steerInput = extractSteerImages(admissionGroup.map((item) => item.text));
+        const decision = admit("room-steer", {
+          speakerPresent: Boolean(speaker),
+          speakerAddressed: !speaker || Boolean(addressed[0]),
+          engineCanSteer: Boolean(instance?.adapter.capabilities.queueing && instance.adapter.steer),
+          carriesImages: !steerInput || steerInput.images.length > 0,
+          engineCanSteerImages: Boolean(steerInput) && engineSteersImages(instance),
+          isQueueHead: Boolean(head && head.id === m[2]),
+        });
+        if (decision.action === "refuse") {
+          restoreHeldChannelQueue(held);
+          return json(res, 409, { error: "only the first queued message can steer" });
+        }
+        if (decision.action === "queue" || !steerInput) {
+          restoreHeldChannelQueue(held);
+          return json(res, 200, {
+            ok: true,
+            queued: true,
+            threadId: targetThreadId,
+            ...(decision.action === "queue" && decision.blockedBy ? { blockedBy: decision.blockedBy } : {}),
+          });
+        }
+        if (steerGroup.length === 0) {
+          restoreHeldChannelQueue(held);
+          return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, blockedBy: "pointed" });
+        }
+        const replyTo = resolveHeldReplyTarget(held, resolveReplyTarget);
+        const speakerName = deps.userName(targetThreadId);
+        let foldedPrompt: string;
+        try {
+          foldedPrompt = steerGroup
+            .map((item, index) =>
+              promptWithReply(
+                steerInput.texts[index] ?? item.text,
+                index === 0
+                  ? replyTo
+                  : item.replyToId
+                    ? resolveReplyTarget(targetThreadId, item.replyToId)
+                    : undefined,
+                speakerName,
+              ),
+            )
+            .join("\n\n");
+        } catch (error) {
+          restoreHeldChannelQueue(held);
+          throw error;
+        }
+        const callsAdapter = Boolean(instance?.adapter.steer);
+        if (callsAdapter) {
+          try {
+            beginHeldChannelQueueSteer(held, steerGroup);
+          } catch (error) {
+            restoreHeldChannelQueue(held);
+            throw error;
+          }
+        }
+        const steered: SteerOutcome = instance?.adapter.steer
+          ? await (steerInput.images.length > 0 && instance.adapter.capabilities.steerImages
+              ? instance.adapter.steer(targetThreadId, foldedPrompt, steerInput.images)
+              : instance.adapter.steer(targetThreadId, foldedPrompt))
+              .catch((): SteerOutcome => "indeterminate")
+          : "refused";
+        // The steer awaited adapter work: re-read every ownership invariant before writing anything.
+        const after = store.group(current.id);
+        const afterSpeakerBotId = after
+          ? groupSpeakers.get(targetThreadId)?.botId ??
+            (targetThreadId === after.threadId ? after.busyBotId : undefined)
+          : undefined;
+        const ownsAfter = Boolean(after && (after.dm
+          ? after.threadId === targetThreadId
+          : store.groupTaskByThread(after.id, targetThreadId)));
+        // A steer the engine took never restores, whatever the speaker is now: the words are in the turn it took them into, and a replay would run them twice.
+        const delivered = steered !== "refused";
+        if (after && delivered) {
+          if (!ownsAfter) {
+            settleHeldChannelQueueHead(held, held.items);
+            return json(res, 409, { error: "the channel switched tasks before it could receive the message" });
+          }
+          const messages: Message[] = [];
+          try {
+            for (const item of steerGroup) messages.push(store.appendMessage(targetThreadId, {
+              role: "user",
+              kind: "text",
+              text: item.text,
+              replyToId: item.replyToId,
+              sendId: item.sendId,
+              channelMode: item.mode,
+              queueId: item.id,
+              via: item.via,
+              steered: true,
+              ...(steered === "indeterminate" ? { steerUnconfirmed: true } : {}),
+              sender: item.sender,
+            }));
+          } catch (error) {
+            // Every line in steerGroup is already in the engine's turn: none returns to the queue, and an unrecorded one keeps its dispatching row for review after a restart.
+            try { settleHeldChannelQueueHead(held, steerGroup, messages.map((message) => message.queueId!)); }
+            catch (settleError) { console.warn("channel-route: could not settle held queue after transcript write failed", settleError); }
+            if (!groupThreadIsWorking(after.id, targetThreadId)) {
+              try { drainQueuedChannelSends(targetThreadId); }
+              catch (drainError) { console.warn("channel-route: could not drain queued sends after transcript write failed", drainError); }
+            }
+            throw error;
+          }
+          settleHeldChannelQueueHead(held, steerGroup);
+          if (!groupThreadIsWorking(after.id, targetThreadId)) {
+            try { drainQueuedChannelSends(targetThreadId); }
+            catch (error) {
+              console.warn("channel-route: could not drain queued sends after steered delivery", error);
+              queueMicrotask(() => {
+                try { drainQueuedChannelSends(targetThreadId); }
+                catch (retryError) { console.warn("channel-route: could not retry queued drain after steered delivery", retryError); }
+              });
+            }
+          }
+          return json(res, 200, {
+            ok: true,
+            steered: steered === "steered",
+            ...(steered === "indeterminate" ? { unconfirmed: true } : {}),
+            threadId: targetThreadId,
+            messages,
+            queueIds: steerGroup.map((item) => item.id),
+          });
+        }
+        if (!after && delivered) {
+          // Settle the head so a restart cannot replay words the dead turn may have run.
+          settleHeldChannelQueueHead(held, steerGroup);
+          return json(res, 404, { error: "no such room" });
+        }
+        if (after && !ownsAfter) {
+          settleHeldChannelQueueHead(held, held.items);
+          return json(res, 409, { error: "the channel switched tasks before it could receive the message" });
+        }
+        restoreHeldChannelQueue(held, { pending: callsAdapter, head: steerGroup });
+        if (after && !groupThreadIsWorking(after.id, targetThreadId)) {
+          const drained = drainQueuedChannelSends(targetThreadId);
+          if (drained === "started") return json(res, 200, { ok: true, started: true, threadId: targetThreadId });
+          if (drained === "failed") return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, blockedBy: "interrupted" });
+          if (drained === "missing") return json(res, 409, { error: "the channel switched tasks before it could receive the message" });
+        }
+        const turnMoved = steered === "refused" && !(after && afterSpeakerBotId === speakerBotId && groupThreadIsWorking(after.id, targetThreadId));
+        return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, ...(turnMoved ? { blockedBy: "turn" } : {}) });
+      } finally {
+        releaseHeldChannelQueue(held);
       }
-      if (steered === "indeterminate" && !after) {
-        // Settle the head so a restart cannot replay words the dead turn may have run.
-        settleHeldChannelQueueHead(held);
-        return json(res, 404, { error: "no such room" });
-      }
-      restoreHeldChannelQueue(held);
-      if (after && !groupThreadIsWorking(after.id, targetThreadId)) drainQueuedChannelSends();
-      return json(res, 200, { ok: true, queued: true, threadId: targetThreadId });
     }
     m = path.match(/^\/api\/groups\/([\w-]+)\/members\/([\w-]+)\/compact$/);
     if (m && method === "POST") {

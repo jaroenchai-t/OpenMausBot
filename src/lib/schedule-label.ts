@@ -1,4 +1,3 @@
-import { atLocalTime } from "@/lib/routine-calendar";
 import type { RoutineSchedule } from "@/lib/routines";
 import { cronScheduleLabel } from "../../shared/cron-label";
 import { cronText } from "@/lib/cron-text";
@@ -7,6 +6,13 @@ import { limitResetWhen } from "@/lib/limit-resets";
 import { intlLocale, t } from "@/lib/i18n";
 
 export const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+export function atLocalTime(day: number, time: string): number {
+  const [hour, minute] = time.split(":").map(Number);
+  const date = new Date(day);
+  date.setHours(hour, minute, 0, 0);
+  return date.getTime();
+}
 
 export function dayName(day: number): string {
   return new Date(2026, 0, 4 + day).toLocaleDateString(intlLocale(), { weekday: "short" });
@@ -60,6 +66,7 @@ function intervalRestrictions(schedule: Extract<RoutineSchedule, { type: "interv
 }
 
 export function scheduleLabel(schedule: RoutineSchedule | { type: "once"; at: number } | { type: "daily"; time: string; weekdays: number[] }): string {
+  if (schedule.type === "event") return t("routines.eventSchedule");
   if (schedule.type === "cron") return cronText(schedule);
   if (schedule.type === "limit_reset") return limitResetWhen(schedule);
   if (schedule.type === "once") return `${niceDate(schedule.at)}, ${niceTime(schedule.at)}`;
@@ -78,6 +85,7 @@ export function scheduleLabel(schedule: RoutineSchedule | { type: "once"; at: nu
 }
 
 export function scheduleSentence(schedule: RoutineSchedule): string {
+  if (schedule.type === "event") return t("routines.eventSchedule");
   if (schedule.type === "cron") return cronScheduleLabel(schedule);
   if (schedule.type === "limit_reset") return limitResetWhen(schedule).toLocaleLowerCase();
   if (schedule.type === "interval") {

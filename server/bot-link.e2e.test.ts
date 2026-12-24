@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { launchVerificationServer, runControlOmb } from "../scripts/control-omb.ts";
 import { linkedAddress } from "../electron/bot-link-address.mjs";
+import { JUST_DO_IT_PROMPT } from "./system-prompt.ts";
 
 type Fixture = Awaited<ReturnType<typeof launchVerificationServer>>;
 
@@ -46,7 +47,7 @@ it("a bot on the computer and a bot on the person's own server hand each other w
     const pairing = await home.api("POST", "/api/auth/pairing", { label: "The person's app", scopes: ["admin", "client"] });
     const owner = (await home.api("POST", "/api/auth/pair", { code: pairing.code })).token as string;
     const thisComputer = { id: (await computer.api("GET", "/.well-known/openmausbot/environment")).environmentId as string, name: "Sam's Mac" };
-    const paired = await home.api("POST", "/api/bot-link/pair", { computer: thisComputer, name: "My server" }, { token: owner });
+    const paired = await home.api("POST", "/api/bot-link/pair", { computer: thisComputer, name: "My server", kind: "computer" }, { token: owner });
     await computer.api("PUT", "/api/bot-link", { on: true, origin: home.url, token: paired.token, name: "Sam's Mac", cloud: paired.place });
     await expect.poll(async () => (await computer.api("GET", "/api/bot-link")), { timeout: 15_000 }).toMatchObject({ on: true, role: "dialer", online: true, peer: { name: "My server" } });
     await expect.poll(async () => (await computer.api("GET", "/api/bot-link")).bots, { timeout: 15_000 }).toBeGreaterThan(0);
@@ -127,7 +128,7 @@ it("a bot on the computer and a bot on the person's own server hand each other w
 
     // The computer's bot hands work to the server's bot by name, and is resumed with its result.
     // The work it is handed carries [LIVE TEAMMATES] with the computer's bots in it, marked as on this computer.
-    home.plan(atlas.id, { reply: "Atlas counted 42 orders.", expectContextIncludes: ["[LIVE TEAMMATES]", "- Writer — on this computer [id: link-"] });
+    home.plan(atlas.id, { reply: "Atlas counted 42 orders.", expectContextIncludes: ["[LIVE TEAMMATES]", "- Writer — on this computer ", "Sam's Mac", "[id: link-"] });
     computer.plan(writer.id,
       { steps: [{ tool: "list_bots", arguments: {} }, { tool: "coordinate_bots", arguments: { bot_ids: ["Atlas"], request_key: "count", message: "Count this week's orders." } }], reply: "Asked Atlas." },
       { reply: "Atlas says 42." });
@@ -183,7 +184,8 @@ it("a bot on the computer and a bot on the person's own server hand each other w
     // there with no shell and no writes outside its working folder, and was told why. Nothing asked the person.
     const drafted = computer.providerTurns().filter((turn) => turn.botId === writer.id).at(-1);
     expect(drafted).toMatchObject({ permissionMode: "acceptEdits", restricted: true });
-    expect(JSON.stringify(drafted.prompt)).toContain("Running commands on this computer is off for work from My Cloud");
+    expect(JSON.stringify(drafted.prompt)).toContain("Running commands on this server is off for work from My server");
+    expect(drafted.system, "a limited turn is not told Full access is on").not.toContain(JUST_DO_IT_PROMPT.trim());
     expect(JSON.stringify(drafted.evidence)).toContain("it may not change settings, add tools, or start or schedule work outside this conversation");
     expect(drafted.approval).toMatchObject({ behavior: "deny" });
     const workHere = (await computer.api("GET", "/api/bots")).bots.find((bot: any) => bot.id === writer.id).tasks.find((task: any) => /Atlas/.test(task.title ?? ""));
@@ -213,7 +215,9 @@ it("a bot on the computer and a bot on the person's own server hand each other w
     const turnsBefore = atlasTurns();
     home.plan(atlas.id, { reply: "Atlas here: 42 orders this week. @Writer please confirm." });
     computer.plan(writer.id, { reply: "Writer confirms: 42." });
-    await computer.cli("send-channel", "--channel", launch.id, "--text", "@Atlas how many orders this week?");
+    // Typed by the person in the app (a browser origin): a line the local API stamps is not theirs, and stays here.
+    const say = (text: string) => computer.api("POST", `/api/groups/${launch.id}/messages`, { text, threadId: launch.activeTaskId }, { status: 202 });
+    await say("@Atlas how many orders this week?");
     const fromAtlas = async () => (await computer.messages(launch.activeTaskId)).filter((message) => message.kind === "text" && message.from?.botId === standIn.id);
     await expect.poll(async () => (await fromAtlas()).map((message) => message.text), { timeout: 40_000 }).toEqual(["Atlas here: 42 orders this week. @Writer please confirm."]);
     await expect.poll(async () => (await computer.messages(launch.activeTaskId)).some((message) => message.kind === "text" && message.from?.botId === writer.id && message.text === "Writer confirms: 42."), { timeout: 40_000 }).toBe(true);
@@ -222,7 +226,8 @@ it("a bot on the computer and a bot on the person's own server hand each other w
     // does, though the person's own line started the round.
     const confirmed = computer.providerTurns().filter((turn) => turn.botId === writer.id).at(-1);
     expect(confirmed).toMatchObject({ permissionMode: "acceptEdits", restricted: true });
-    expect(JSON.stringify(confirmed.prompt)).toContain("Running commands on this computer is off for work from My Cloud");
+    expect(confirmed.system, "nor is a limited room turn").not.toContain(JUST_DO_IT_PROMPT.trim());
+    expect(JSON.stringify(confirmed.prompt)).toContain("Running commands on this server is off for work from My server");
     const roomWork = (await home.api("GET", "/api/bots")).bots.find((bot: any) => bot.id === atlas.id).tasks.find((task: any) => task.title === "@Launch · work");
     expect(roomWork, "the room's turns run in one thread of their own on the server").toBeTruthy();
     const read = (await home.messages(roomWork.threadId)).map((message) => message.text ?? "").join("\n");
@@ -242,7 +247,7 @@ it("a bot on the computer and a bot on the person's own server hand each other w
     const resaved = (await computer.api("PATCH", `/api/groups/${launch.id}`, { memberIds: [writer.id, standIn.id, "link-0000abcd-nobody"] })).group;
     expect(resaved.memberIds).toEqual([writer.id, standIn.id]);
     expect(resaved.farMembers).toEqual([{ id: standIn.id, name: "Atlas", place: "My server", state: "off" }]);
-    await computer.cli("send-channel", "--channel", launch.id, "--text", "@Atlas are you there?");
+    await say("@Atlas are you there?");
     await expect.poll(async () => (await computer.messages(launch.activeTaskId)).some((message) => message.kind === "activity" && /The link to My server is off now/u.test(message.tool?.name ?? "")), { timeout: 20_000 }).toBe(true);
     expect(atlasTurns()).toBe(turnsBefore + 1);
     // The person removes it: then nothing of it is left here.
@@ -267,7 +272,7 @@ it("bots made, renamed, hidden or shown after the link is on reach the other pla
     const pairing = await home.api("POST", "/api/auth/pairing", { label: "The person's app", scopes: ["admin", "client"] });
     const owner = (await home.api("POST", "/api/auth/pair", { code: pairing.code })).token as string;
     const thisComputer = { id: (await computer.api("GET", "/.well-known/openmausbot/environment")).environmentId as string, name: "Sam's Mac" };
-    const paired = await home.api("POST", "/api/bot-link/pair", { computer: thisComputer, name: "My server" }, { token: owner });
+    const paired = await home.api("POST", "/api/bot-link/pair", { computer: thisComputer, name: "My server", kind: "computer" }, { token: owner });
     await computer.api("PUT", "/api/bot-link", { on: true, origin: home.url, token: paired.token, name: "Sam's Mac", cloud: paired.place });
     await expect.poll(async () => (await computer.api("GET", "/api/bot-link")).online, { timeout: 15_000 }).toBe(true);
     const farNames = async (side: typeof computer) => ((await side.api("GET", "/api/bot-link/bots")).bots as any[]).map((row) => row.name).sort();
@@ -306,6 +311,94 @@ it("bots made, renamed, hidden or shown after the link is on reach the other pla
     expect(said[0]).not.toMatch(/only within one place|can't be reached from here/u);
     for (const twin of twins) expect(said[1]).toContain(linkedAddress(paired.place.id, twin.id));
     expect(said[1]).toContain("Send it again with the id of the one you mean");
+  } finally {
+    await Promise.all(fixtures.map((fixture) => fixture.close()));
+  }
+}, 180_000);
+
+it("with the link on, an ordinary bot's roster has the other place's bots and a message naming one gets no can't-be-reached note; off, neither", async () => {
+  const fixtures = [await launchVerificationServer({}, undefined, undefined, undefined, undefined, { scripted: true }),
+    await launchVerificationServer({}, undefined, undefined, undefined, undefined, { scripted: true })];
+  const computer = place(fixtures[0]!), home = place(fixtures[1]!);
+  try {
+    const writer = (await computer.cli("new-bot", "--name", "Writer")).bot;
+    const ziggyHere = (await computer.cli("new-bot", "--name", "Ziggy")).bot;
+    await home.cli("new-bot", "--name", "Atlas");
+    const ziggyThere = (await home.cli("new-bot", "--name", "Ziggy")).bot;
+    // The app says where the person's other bots live, and keeps saying it while the link is on.
+    await computer.api("PUT", "/api/places/elsewhere", { v: 1, self: { name: "Sam's Mac", kind: "computer" }, places: [{ name: "My server", kind: "cloud", bots: ["Atlas", "Ziggy"], seen: Date.now() }] });
+    const preview = async () => JSON.stringify(await computer.api("GET", `/api/bots/${writer.id}/system-prompt`));
+    // Each in a conversation of its own, so its engine starts with the system prompt of that moment.
+    const turn = async (text: string) => {
+      const before = computer.providerTurns().filter((one) => one.botId === writer.id).length;
+      const { task } = await computer.api("POST", `/api/bots/${writer.id}/tasks`, { title: text.slice(0, 30) }, { status: 201 });
+      await computer.cli("send", "--bot", writer.id, "--task", task.threadId, "--text", text);
+      expect((await computer.cli("wait", "--bot", writer.id, "--task", task.threadId, "--timeout", "30")).status).toBe("settled");
+      const turns = computer.providerTurns().filter((one) => one.botId === writer.id);
+      expect(turns.length).toBe(before + 1);
+      return `${turns.at(-1)!.system}\n${JSON.stringify(turns.at(-1)!.prompt)}`;
+    };
+
+    // Off: the roster has only this computer's bots (and the line naming where the others live), and a message naming
+    // Atlas is told plainly that it can't be reached.
+    computer.plan(writer.id, { reply: "Atlas is on My server." }, { reply: "Asked Atlas." },
+      { steps: [{ tool: "coordinate_bots", arguments: { bot_ids: ["Ziggy"], request_key: "ziggy", message: "Name my cactus." }, expectError: true }], reply: "Which Ziggy?" });
+    expect(await preview()).not.toContain("OTHER PLACE BOTS");
+    const off = await turn("@Atlas can you count the orders?");
+    expect(off).toContain("can't be reached from here");
+    expect(off).not.toContain("- Atlas — ");
+
+    const pairing = await home.api("POST", "/api/auth/pairing", { label: "The person's app", scopes: ["admin", "client"] });
+    const owner = (await home.api("POST", "/api/auth/pair", { code: pairing.code })).token as string;
+    const thisComputer = { id: (await computer.api("GET", "/.well-known/openmausbot/environment")).environmentId as string, name: "Sam's Mac" };
+    const paired = await home.api("POST", "/api/bot-link/pair", { computer: thisComputer, name: "My server", kind: "computer" }, { token: owner });
+    await computer.api("PUT", "/api/bot-link", { on: true, origin: home.url, token: paired.token, name: "Sam's Mac", cloud: paired.place });
+    await expect.poll(async () => (await computer.api("GET", "/api/bot-link")).online, { timeout: 15_000 }).toBe(true);
+
+    // On: the ordinary bot's roster lists the server's bots with where they live, the Ziggy there told apart from the
+    // one here, and the same message gets no note.
+    await expect.poll(preview, { timeout: 15_000 }).toContain("- Atlas — General assistant, on My Cloud [id: link-");
+    expect(await preview()).toContain(`- Ziggy — General assistant, on My Cloud, not the Ziggy here [id: ${linkedAddress(paired.place.id, ziggyThere.id)}]`);
+    const on = await turn("@Atlas can you count the orders?");
+    expect(on).toContain("- Atlas — General assistant, on My Cloud");
+    expect(on).not.toMatch(/can't be reached|not reachable from here/u);
+
+    // A name both places have is not settled on the one here: the bot is asked which, with both ids and places.
+    await turn("Ask the Ziggy on My server to name my cactus.");
+    const said = ((computer.providerTurns().filter((one) => one.botId === writer.id).at(-1)?.evidence ?? []) as any[]).filter((entry) => entry?.step).map((entry) => JSON.stringify(entry.response));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain(`Ziggy here (id ${ziggyHere.id})`);
+    expect(said[0]).toContain(`Ziggy on My server (id ${linkedAddress(paired.place.id, ziggyThere.id)})`);
+  } finally {
+    await Promise.all(fixtures.map((fixture) => fixture.close()));
+  }
+}, 180_000);
+
+it("a server reads its own saved link at start, and not a record another place wrote that names this server as that place's peer", async () => {
+  // Coming home from My Cloud restored the Cloud's backup on the computer: that record names the computer as the Cloud's
+  // peer, so the computer's bots were told their own computer was another place, offline for good.
+  const COMPUTER = "11111111-1111-4111-8111-111111111111", CLOUD = "22222222-2222-4222-8222-222222222222", OTHER = "33333333-3333-4333-8333-333333333333";
+  const record = (self: { id: string; name: string }, ...computers: Array<{ id: string; name: string }>) => JSON.stringify({ v: 2, role: "acceptor", self, threads: {}, work: {},
+    peers: Object.fromEntries(computers.map((computer, index) => [`${index}`.repeat(8), { place: computer, bots: [{ id: "writer", name: "Writer" }], sessionId: `s${index}`, seenAt: Date.now() }])) });
+  const seeded = (id: string, text: string) => (_config: Record<string, any>, dataDir: string) => {
+    writeFileSync(join(dataDir, "environment-id"), `${id}\n`, { mode: 0o600 });
+    writeFileSync(join(dataDir, "bot-link.json"), text, { mode: 0o600 });
+  };
+  // The Cloud links this computer and a third one: this computer must not take the Cloud's place for that one either.
+  const foreign = record({ id: CLOUD, name: "My Cloud" }, { id: COMPUTER, name: "Sam's Mac" }, { id: OTHER, name: "Studio" }), own = record({ id: CLOUD, name: "My Cloud" }, { id: OTHER, name: "Studio" });
+  const fixtures = await Promise.all([
+    launchVerificationServer({}, undefined, undefined, undefined, undefined, { scripted: true }, [], undefined, undefined, seeded(COMPUTER, foreign)),
+    launchVerificationServer({}, undefined, undefined, undefined, undefined, { scripted: true }, [], undefined, undefined, seeded(CLOUD, own)),
+  ]);
+  const computer = place(fixtures[0]!), cloud = place(fixtures[1]!);
+  try {
+    expect((await computer.api("GET", "/.well-known/openmausbot/environment")).environmentId).toBe(COMPUTER);
+    expect(await computer.api("GET", "/api/bot-link")).toEqual({ on: false });
+    expect((await computer.api("GET", "/api/bot-link/bots")).bots).toEqual([]);
+    expect(readFileSync(join(computer.dataDir, "bot-link.json"), "utf8"), "the record is left as it is").toBe(foreign);
+
+    expect((await cloud.api("GET", "/.well-known/openmausbot/environment")).environmentId).toBe(CLOUD);
+    expect(await cloud.api("GET", "/api/bot-link")).toMatchObject({ on: true, role: "acceptor" });
   } finally {
     await Promise.all(fixtures.map((fixture) => fixture.close()));
   }

@@ -163,6 +163,57 @@ describe("undoAccept", () => {
   });
 });
 
+describe("findAccepted, undoRemove", () => {
+  const accepted = (input: Parameters<TeamMemory["propose"]>[1], section = "") => {
+    const { entry } = memory.propose(section, input, source);
+    memory.resolve(section, entry.id, "accept");
+    return memory.list(section).find((candidate) => candidate.id === entry.id)!;
+  };
+
+  it("finds an accepted entry by its key, else by kind and name, never a pending one or another team's", () => {
+    const colour = accepted({ kind: "decision", name: "Tapa colour", detail: "Amber", key: "tapa/colour" });
+    expect(memory.findAccepted("", { key: "tapa/colour" })?.id).toBe(colour.id);
+    expect(memory.findAccepted("", { key: "wrong/key", kind: "decision", name: "  tapa COLOUR " })?.id).toBe(colour.id);
+    expect(memory.findAccepted("", { kind: "term", name: "Tapa colour" })).toBeUndefined();
+    memory.propose("", { kind: "term", name: "Pending", detail: "not reviewed" }, source);
+    expect(memory.findAccepted("", { kind: "term", name: "Pending" })).toBeUndefined();
+    expect(memory.findAccepted("Other team", { key: "tapa/colour" })).toBeUndefined();
+  });
+
+  it("brings a removed entry back exactly as it was, once", () => {
+    const entry = accepted({ kind: "term", name: "OKR", detail: "The quarter's goals." });
+    memory.remove("", entry.id, entry.revision);
+    const removed = memory.list("", true).find((candidate) => candidate.id === entry.id)!;
+    expect(removed.status).toBe("deleted");
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(true);
+    expect(memory.list("")).toEqual([entry]);
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(false);
+  });
+
+  it("keeps all 50 earlier versions when it brings a removed entry back", () => {
+    let entry = accepted({ kind: "term", name: "OKR", detail: "v0" });
+    for (let version = 1; version <= 50; version++) {
+      const edited = memory.update("", entry.id, { detail: `v${version}` })!;
+      entry = memory.list("").find((candidate) => candidate.id === edited.id)!;
+    }
+    expect(entry.history).toHaveLength(50);
+    memory.remove("", entry.id, entry.revision);
+    const removed = memory.list("", true).find((candidate) => candidate.id === entry.id)!;
+    expect(removed.history).toHaveLength(51);
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(true);
+    expect(memory.list("")).toEqual([entry]);
+  });
+
+  it("does not bring an entry back over a newer one with its key", () => {
+    const entry = accepted({ kind: "term", name: "OKR", detail: "first" });
+    memory.remove("", entry.id, entry.revision);
+    const removed = memory.list("", true).find((candidate) => candidate.id === entry.id)!;
+    accepted({ kind: "term", name: "OKR", detail: "second" });
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(false);
+    expect(memory.list("").map((candidate) => candidate.detail)).toEqual(["second"]);
+  });
+});
+
 describe("resolve, update, remove", () => {
   it("rejects edits that collide with another accepted fact", () => {
     const a = memory.propose("", { kind: "term", name: "Alex", detail: "term" }, source);
@@ -265,6 +316,21 @@ it("rejects stale edits, deletion and pending replacements while retaining the o
   expect(new TeamMemoryConflict("Another wording")).not.toHaveProperty("errorKey");
 });
 
+it("keeps a previous version and a new date only when the name or the text changed", async () => {
+  const { entry } = memory.propose("", { kind: "term", name: "Station", detail: "On air" }, source);
+  memory.resolve("", entry.id, "accept");
+  const written = memory.list("")[0].updatedAt;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  memory.update("", entry.id, { pinned: true });
+  memory.update("", entry.id, { pinned: false });
+  memory.update("", entry.id, { detail: "On air" });
+  expect(memory.list("")[0].history).toBeUndefined();
+  expect(memory.list("")[0].updatedAt).toBe(written);
+  memory.update("", entry.id, { detail: "Off air" });
+  memory.update("", entry.id, { name: "Stationhouse" });
+  expect(memory.list("")[0].history?.map((version) => `${version.name}: ${version.detail}`)).toEqual(["Station: On air", "Station: Off air"]);
+});
+
 it("replaces a keyed decision even when its name changes and preserves its history", () => {
   const first = memory.propose("", { kind: "decision", name: "Blue treatment", detail: "Use blue", key: "tapa/colour" }, source);
   memory.resolve("", first.entry.id, "accept");
@@ -344,6 +410,31 @@ it("requires every query term in shared search, including signed numbers", () =>
   expect(memory.search("", "amber missing")).toHaveLength(0);
   expect(memory.search("", "exposure -2")).toHaveLength(1);
   expect(memory.search("", "exposure 2")).toHaveLength(0);
+});
+
+it("answers a memory-only or team-only recall, and gives a bot whose memory is off no team facts, unsearched", () => {
+  const entry = memory.propose("", { kind: "decision", name: "Grade", detail: "Amber exposure", key: "project/grade" }, source).entry;
+  memory.resolve("", entry.id, "accept");
+  const mine = [{ file: "notes.md" }];
+  const team = memory.scopedRecall("team", true, mine, "", "amber", 12);
+  expect(Object.keys(team)).toEqual(["hits", "memoryHits", "teamHits"]);
+  expect(team.hits).toEqual([]);
+  expect(team.memoryHits).toBe(mine);
+  expect(team.teamHits).toEqual(memory.search("", "amber", 12));
+  expect(team.teamHits).toHaveLength(1);
+  expect(memory.scopedRecall("team", true, [], "", "amber", 12, { since: Date.now() + 3_600_000 }).teamHits, "the range reaches the search").toEqual([]);
+  expect(memory.scopedRecall("memory", true, mine, "", "amber", 12)).toEqual({ hits: [], memoryHits: mine, teamHits: [] });
+  expect(memory.scopedRecall("memory", false, [], "", "amber", 12)).toEqual({ hits: [], memoryHits: [], teamHits: [] });
+  let searched = 0;
+  const search = memory.search.bind(memory);
+  memory.search = (...args) => { searched += 1; return search(...args); };
+  const off = memory.scopedRecall("team", false, [], "", "amber", 12);
+  expect(off).toEqual({ hits: [], memoryHits: [], teamHits: [], teamMemoryDisabled: true });
+  expect(Object.keys(off)).toEqual(["hits", "memoryHits", "teamHits", "teamMemoryDisabled"]);
+  memory.scopedRecall("memory", true, [], "", "amber", 12);
+  expect(searched).toBe(0);
+  memory.scopedRecall("team", true, [], "", "amber", 12);
+  expect(searched).toBe(1);
 });
 
 it("does not allocate section ownership during a read", () => {

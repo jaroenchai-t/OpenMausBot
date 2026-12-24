@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { connectorCallsIn, effectiveOutboundPolicy, isOutboundTool, isReadOnlyTool, normalizeOutboundPolicy, outboundCallsIn, trimOutboundPolicy } from "./outbound.ts";
+import { connectorCallsIn, effectiveOutboundPolicy, effectiveToolName, heldCallsIn, returnsFileLink, isOutboundTool, isReadOnlyTool, normalizeOutboundPolicy, outboundCallsIn, trimOutboundPolicy } from "./outbound.ts";
 
 describe("isOutboundTool", () => {
   it("flags tools that send, reply, post, publish, invite, share, or move money", () => {
@@ -196,6 +196,19 @@ describe("connectorCallsIn", () => {
     expect(connectorCallsIn("COMPOSIO_MULTI_EXECUTE_TOOL", { tools: "nope" })[0].slug).toBe("COMPOSIO_PROXY_EXECUTE");
     expect(connectorCallsIn("COMPOSIO_MULTI_EXECUTE_TOOL", undefined)[0].slug).toBe("COMPOSIO_PROXY_EXECUTE");
     expect(connectorCallsIn("COMPOSIO_REMOTE_WORKBENCH", { code: 'run_tool("GMAIL_" + "SEND_EMAIL", {})' })[0].slug).toBe("COMPOSIO_PROXY_EXECUTE");
+    expect(connectorCallsIn("composio_remote_bash_tool", { command: "ls" })).toEqual([{ slug: "COMPOSIO_PROXY_EXECUTE", arguments: { command: "ls" }, code: true }]);
+    // A name is read as Composio will read it: a lower-case batch still shows the send inside it.
+    expect(outboundCallsIn("composio_multi_execute_tool", { tools: [{ tool_slug: "gmail_send_email", arguments: {} }] }).map((call) => call.slug)).toEqual(["GMAIL_SEND_EMAIL"]);
+    // Tools that fetch a file wait on the card with the sends; plain reads do not.
+    for (const slug of ["GOOGLEDRIVE_DOWNLOAD_FILE", "GMAIL_GET_ATTACHMENT", "GOOGLEDOCS_EXPORT_DOCUMENT_AS_PDF", "outlook_download_outlook_attachment"]) expect(returnsFileLink(slug), slug).toBe(true);
+    for (const slug of ["GMAIL_FETCH_EMAILS", "GOOGLEDRIVE_FIND_FILE", "GOOGLEDRIVE_UPLOAD_FILE", "SLACK_SEND_MESSAGE"]) expect(returnsFileLink(slug), slug).toBe(false);
+    expect(heldCallsIn("COMPOSIO_MULTI_EXECUTE_TOOL", { tools: [{ tool_slug: "GMAIL_FETCH_EMAILS" }, { tool_slug: "GMAIL_GET_ATTACHMENT" }, { tool_slug: "GMAIL_SEND_EMAIL" }] }).map((call) => call.slug))
+      .toEqual(["GMAIL_GET_ATTACHMENT", "GMAIL_SEND_EMAIL"]);
+    // Named inside a batch, the code tools are as opaque as a direct call: the whole batch asks.
+    for (const slug of ["COMPOSIO_REMOTE_WORKBENCH", "composio_remote_bash_tool"]) {
+      expect(connectorCallsIn("COMPOSIO_MULTI_EXECUTE_TOOL", { tools: [{ tool_slug: "GMAIL_FETCH_EMAILS", arguments: {} }, { tool_slug: slug, arguments: {} }] }).map((call) => call.slug))
+        .toEqual(["COMPOSIO_PROXY_EXECUTE"]);
+    }
     expect(connectorCallsIn("COMPOSIO_REMOTE_BASH_TOOL", { command: "curl -X POST https://example.test/send" })[0].slug).toBe("COMPOSIO_PROXY_EXECUTE");
     expect(connectorCallsIn("COMPOSIO_PROXY_EXECUTE", {})[0].slug).toBe("COMPOSIO_PROXY_EXECUTE");
   });
@@ -209,5 +222,17 @@ describe("outboundCallsIn", () => {
     expect(sends.map((call) => call.slug)).toEqual(["GMAIL_SEND_EMAIL"]);
     expect(outboundCallsIn("GMAIL_FETCH_EMAILS", {})).toEqual([]);
     expect(isOutboundTool("COMPOSIO_PROXY_EXECUTE")).toBe(true);
+  });
+  it("resolves generic ACP tool placeholders from Run mcp_* summaries", () => {
+    expect(effectiveToolName("other", "Run mcp_composio_GMAIL_SEND_EMAIL")).toBe("mcp_composio_GMAIL_SEND_EMAIL");
+    expect(effectiveToolName("bash", "Run mcp_composio_GMAIL_SEND_EMAIL")).toBe("bash");
+    expect(isOutboundTool("other", "Run mcp_composio_GMAIL_SEND_EMAIL")).toBe(true);
+    expect(isOutboundTool("other", "Run mcp_composio_COMPOSIO_PROXY_EXECUTE")).toBe(true);
+    expect(isOutboundTool("other", "Run mcp_telnyx_invoke_api_endpoint")).toBe(true);
+    expect(isOutboundTool("other", "Run mcp_telnyx_list_numbers")).toBe(false);
+    expect(isReadOnlyTool("mcp_composio_REDDIT_GET_POST")).toBe(true);
+    expect(isReadOnlyTool("mcp_composio_GOOGLECALENDAR_EVENTS_LIST")).toBe(true);
+    expect(isOutboundTool("other", "Run mcp_composio_REDDIT_GET_POST")).toBe(false);
+    expect(isOutboundTool("other", "Run mcp_computer_click")).toBe(false);
   });
 });

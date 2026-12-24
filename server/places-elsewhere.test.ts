@@ -98,6 +98,18 @@ describe("when the app couldn't read a place lately", () => {
     expect(resolveTeammate(bots, bots[0]!, "Ziggy", here.explain)).toEqual({ error: expect.stringContaining("hasn't seen the bots on My Cloud lately, so it may live there.") });
   });
 
+  it("a place the link reaches is not said to be out of reach: no note for the bot and no line for the person; a team's still is", () => {
+    const here = createPlacesElsewhere({ dataDir: dataDir() });
+    here.write({ v: 1, self: { name: "this computer", kind: "computer" }, places: [{ name: "My Cloud", kind: "cloud", bots: ["Cocoa"] }, { name: "Acme", kind: "team", bots: ["Sales"] }] });
+    const linked = (kind: string) => kind !== "team";
+    expect(here.mentioned("ask @Cocoa", [])).toContain("can't be reached from here");
+    expect(here.mentioned("ask @Cocoa", [], linked)).toBe("");
+    expect(here.missed("ask @Cocoa", [])).toHaveLength(1);
+    expect(here.missed("ask @Cocoa", [], linked)).toEqual([]);
+    expect(here.mentioned("ask @Sales", [], linked)).toContain("Sales lives in Acme, the person's team, not here.");
+    expect(here.missed("ask @Sales", [], linked)).toHaveLength(1);
+  });
+
   it("a place the app no longer lists is named, but nothing is offered there", () => {
     const here = createPlacesElsewhere({ dataDir: dataDir() });
     here.write({ v: 1, self: { name: "this computer", kind: "computer" }, places: [{ ...ZIGGY, away: true }, { name: "Acme", kind: "team", bots: ["Sales"], away: true }] });
@@ -142,6 +154,13 @@ describe("when the app couldn't read a place lately", () => {
       { name: "Garage server", kind: "server", bots: ["Ledger", "Quill", "Ink", "Echo", "Fern"] }] });
     expect(many.roster("tool"), "twelve names in all").toContain("Bot 9 (on Work laptop); Ledger, Quill (on Garage server); and 3 more.");
     expect(many.roster("roster")).toMatch(/^- In the person's other places, not reachable from here \(if asked for one, say where it lives\): Bot 0, .*Bot 9 \(on Work laptop\); Ledger, Quill \(on Garage server\); and 3 more$/u);
+  });
+
+  it("list_rooms says where unsynced rooms may live without claiming they exist", () => {
+    const here = createPlacesElsewhere({ dataDir: dataDir() });
+    expect(here.roomsHint()).toBe("");
+    here.write({ v: 1, self: { name: "Garage server", kind: "server" }, places: [LAPTOP, { ...CLOUD, away: true }] });
+    expect(here.roomsHint()).toBe("Rooms on another of the person's places (Work laptop) are not synced or reachable from here. Ask a bot on that place to list or post in them; an absent room here does not mean it does not exist elsewhere.");
   });
 
   it("the roster line in the system prompt stays the same bytes as time passes, and never names a team's bots", () => {
@@ -213,7 +232,7 @@ describe("a team the person is a member of", () => {
     const here = createPlacesElsewhere({ dataDir: dataDir() });
     here.write({ v: 1, self: { name: "Garage server", kind: "server" }, places: [ACME] });
     const told = (here.explain("Support") as { where: string }).where;
-    expect(told).toContain("Tell the person they can ask it in Acme, or, from My Cloud, move a bot to Acme.");
+    expect(told).toContain("Tell the person they can ask it in Acme, or, from a My Cloud of theirs, move a bot to Acme.");
     expect(told).not.toMatch(/bring their bots together|my home|Bring them together|Keep this computer/);
     expect(resolveTeammate([{ id: "chief", name: "Chief" }], { id: "chief", name: "Chief" }, "Support", here.explain)).toEqual({ error: told });
   });

@@ -1,28 +1,14 @@
 // Security: model text never turns an arbitrary local path into a browser request; transcript paths resolve through
 // attachmentImageUrl.
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
   Download,
-  ExternalLink,
   Eye,
-  FileText,
-  FolderOpen,
   ImageOff,
   LoaderCircle,
   Maximize2,
   RotateCcw,
-  X,
 } from "lucide-react";
 
 import {
@@ -31,14 +17,18 @@ import {
   type TranscriptFileAttachment,
   type TranscriptImageAttachment,
 } from "@/lib/composer-attachments";
+import { FileTypeIcon } from "./FileTypeIcon";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
-import { revealBridge, revealHostPath, revealProblemText, REVEALABLE_PATH } from "@/lib/reveal-host-path";
 import { serverErrorText } from "@/lib/server-error";
-import { CopyImageButton } from "./CopyImageButton";
 import { FilePreviewButton } from "./FilePreviewButton";
 import { chipNameAction, SaveIconButton, useHtmlPreview } from "./HtmlFilePreview";
-import { ImageLoading } from "./ImageLoading"; import { openLinkedFolder } from "./RevealOriginalMenu"; import { serverFetch } from "@/lib/relay-server";
+import { ImageLoading } from "./ImageLoading"; import { OutsideWorkspaceFile } from "./OutsideWorkspacePreview"; import { openLinkedFolder } from "./RevealOriginalMenu"; import { isPlaceId } from "@/lib/place-chat"; import { serverFetch } from "@/lib/relay-server";
+import { lazyScreen } from "./lazy-screens";
+import { useMediaBesideChat } from "./media-pane/open-media";
+import { resolvePreviewQueue, useTranscriptImageQueue } from "./image-preview-queue-context";
+
+export { OutsideWorkspaceFile };
 
 export interface PreviewImage {
   src: string;
@@ -191,6 +181,20 @@ export function isExternalImageSource(src: string): boolean {
   return networkSpelling.startsWith("//") || /^https?:/i.test(networkSpelling);
 }
 
+/** The host a blocked image would come from, with no path or query: those can carry a token, and the host is what the
+ * person needs to decide whether to load it. */
+export function externalImageHost(src: string): string | null {
+  if (!isExternalImageSource(src)) return null;
+  try {
+    // A network-path reference inherits the scheme, and only its host is wanted here; giving it one keeps this working
+    // where there is no document to resolve against.
+    const value = src.trim();
+    return new URL(value.startsWith("//") ? `http:${value}` : value).host || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Security: the host path never enters the browser URL; the server proves this message rendered an image at this source
  * offset.
@@ -225,20 +229,25 @@ export async function requestMessageFile(
   filePath: string,
   message: MessageAttachmentContext,
   signal: AbortSignal,
-  options?: { entry?: string; list?: boolean; mediaLink?: boolean },
+  options?: { entry?: string; list?: boolean; mediaLink?: boolean; allowOutsideWorkspace?: boolean },
 ): Promise<Response> {
   const response = await serverFetch(`/api/threads/${encodeURIComponent(message.threadId)}/messages/${encodeURIComponent(message.messageId)}/file`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       path: filePath,
-      ...(options?.entry !== undefined ? { entry: options.entry } : options?.list ? { listFolder: true } : options?.mediaLink ? { media: true } : {}),
+      ...(options?.allowOutsideWorkspace ? { allowOutsideWorkspace: true } : {}),
+      ...(options?.entry !== undefined ? { entry: options.entry } : options?.allowOutsideWorkspace ? {} : options?.list ? { listFolder: true } : options?.mediaLink ? { media: true } : {}),
     }),
     signal,
   });
   if (!response.ok) {
-    const body = await response.json().catch(() => null) as { error?: string; code?: string } | null;
-    throw Object.assign(new Error(serverErrorText(body, body?.error ?? t("attach.downloadFailed"))), { code: body?.code, status: response.status });
+    const body = await response.json().catch(() => null) as { error?: string; code?: string; canOpenOutside?: unknown } | null;
+    throw Object.assign(new Error(serverErrorText(body, body?.error ?? t("attach.downloadFailed"))), {
+      code: body?.code,
+      status: response.status,
+      ...(body?.canOpenOutside === true ? { canOpenOutside: true } : {}),
+    });
   }
   return response;
 }
@@ -255,6 +264,7 @@ export function useLocalFileSave(filePath: string, name?: string, message?: Mess
   const [reason, setReason] = useState("");
   const [savedTo, setSavedTo] = useState("");
   const [failureCode, setFailureCode] = useState<unknown>(undefined);
+  const [canOpenOutside, setCanOpenOutside] = useState(false);
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const request = useRef<AbortController | null>(null);
   const saving = useRef(false);
@@ -276,11 +286,12 @@ export function useLocalFileSave(filePath: string, name?: string, message?: Mess
     setReason("");
     setSavedTo("");
     setFailureCode(undefined);
+    setCanOpenOutside(false);
     setFolder(null);
     setState("idle");
   }, [filePath, entry, message?.messageId, message?.threadId]);
 
-  const save = useCallback(async () => {
+  const save = useCallback(async (options?: { allowOutsideWorkspace?: boolean }) => {
     if (saving.current) return;
     if (!message) {
       setReason(t("attach.unavailableOld"));
@@ -294,17 +305,23 @@ export function useLocalFileSave(filePath: string, name?: string, message?: Mess
     }
     setReason("");
     setFailureCode(undefined);
+    setCanOpenOutside(false);
     setState("saving");
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     try {
-      const response = await requestMessageFile(filePath, message, controller.signal, entry === undefined ? { list: true } : { entry });
+      const requestOptions = entry !== undefined
+        ? { entry }
+        : options?.allowOutsideWorkspace
+          ? { allowOutsideWorkspace: true }
+          : { list: true };
+      const response = await requestMessageFile(filePath, message, controller.signal, requestOptions);
       if (response.headers.get("x-openmausbot-folder") === "1") {
         const listing = await response.json() as MessageFolderListing;
         if (!mounted.current || controller.signal.aborted) return;
         setState("idle");
-        if (!(await openLinkedFolder(filePath)) && !controller.signal.aborted) setFolder(listing); // Security: only a path this message's route just authorized reaches the desktop bridge.
+        if (!(!isPlaceId(message.threadId) && await openLinkedFolder(filePath)) && !controller.signal.aborted) setFolder(listing); // Security: only a path this message's route just authorized reaches the desktop bridge.
         return;
       }
       const blob = await response.blob();
@@ -342,6 +359,7 @@ export function useLocalFileSave(filePath: string, name?: string, message?: Mess
       if (!mounted.current || controller.signal.aborted) return;
       setReason(error instanceof Error ? error.message : t("attach.saveFailed"));
       setFailureCode((error as { code?: unknown } | null)?.code);
+      setCanOpenOutside((error as { canOpenOutside?: unknown } | null)?.canOpenOutside === true);
       setState("failed");
     } finally {
       if (request.current === controller) {
@@ -352,7 +370,7 @@ export function useLocalFileSave(filePath: string, name?: string, message?: Mess
   }, [filePath, entry, message?.messageId, message?.threadId, name]);
 
   const outsideWorkspace = failureCode === "outside_workspace"; // Retrying can't move a file into the folder or make it smaller.
-  return { state, reason, savedTo, outsideWorkspace, retryable: state === "failed" && !outsideWorkspace && failureCode !== "file_too_large", folder, save };
+  return { state, reason, savedTo, outsideWorkspace, canOpenOutside, retryable: state === "failed" && !outsideWorkspace && failureCode !== "file_too_large", folder, save };
 }
 
 export function saveFailureText(save: { reason: string; outsideWorkspace: boolean }): string {
@@ -373,24 +391,24 @@ function MessageFolderFile({ folderPath, name, bytes, message }: {
 }) {
   const save = useLocalFileSave(folderPath, name, message, name);
   return (
-    <li className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+    <li className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5">
       <button
         type="button"
         onClick={() => void save.save()}
         disabled={save.state === "saving"}
         aria-label={t("attach.saveAria", { name })}
-        className="inline-flex min-h-8 min-w-0 items-center gap-1 break-all text-start text-accent underline decoration-accent/40 hover:decoration-accent disabled:cursor-wait"
+        className="inline-flex min-h-8 min-w-0 max-w-full items-center gap-1 break-all text-start text-accent underline decoration-accent/40 hover:decoration-accent disabled:cursor-wait"
       >
         {save.state === "saving" ? (
           <LoaderCircle size={12} className="shrink-0 animate-spin" aria-hidden="true" />
         ) : save.state === "saved" ? (
           <Check size={12} className="shrink-0 text-success" aria-hidden="true" />
         ) : (
-          <FileText size={12} className="shrink-0" aria-hidden="true" />
+          <FileTypeIcon name={name} size={12} />
         )}
         {name}
       </button>
-      <span className="text-ink-secondary">{folderFileSize(bytes)}</span>
+      <span className="shrink-0 text-ink-secondary">{folderFileSize(bytes)}</span>
       {save.state === "failed" && <span role="alert" className="text-danger">{save.reason}</span>}
     </li>
   );
@@ -417,234 +435,12 @@ export function MessageFolderFiles({ folderPath, listing, message }: {
   );
 }
 
-export function OutsideWorkspaceFile({ filePath, standalone = false }: { filePath: string; standalone?: boolean }) {
-  const [problem, setProblem] = useState("");
-  const reveal = revealBridge();
-  if (!reveal || !REVEALABLE_PATH.test(filePath)) {
-    return (
-      <code title={t("attach.outsideWorkspacePath")} className="select-all whitespace-pre-wrap break-all text-ink">
-        {filePath}
-      </code>
-    );
-  }
-  const show = async () => {
-    setProblem("");
-    const result = await revealHostPath(filePath);
-    const text = revealProblemText(result);
-    if (text) setProblem(text);
-  };
-  return (
-    <>
-      <button
-        type="button"
-        onClick={() => void show()}
-        title={filePath}
-        className={standalone ? "ui-button touch:min-h-10" : "inline-flex items-center gap-1 text-accent underline decoration-accent/40 hover:decoration-accent"}
-      >
-        <FolderOpen size={standalone ? 14 : 12} className="shrink-0" aria-hidden="true" />
-        {t("attach.showInFolder")}
-      </button>
-      {problem && <span role="alert" className="text-danger">{problem}</span>}
-    </>
-  );
-}
+export { AttachmentPreviewDialog } from "./AttachmentPreviewDialog";
 
-export function AttachmentPreviewDialog({
-  image,
-  images,
-  initialIndex = 0,
-  onClose,
-}: {
-  image: PreviewImage;
-  images?: PreviewImage[];
-  initialIndex?: number;
-  onClose: () => void;
-}) {
-  const items = images?.length ? images : [image];
-  const [index, setIndex] = useState(() => Math.min(Math.max(initialIndex, 0), items.length - 1));
-  const current = items[index] ?? image;
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef(onClose);
-  const [loadedSources, setLoadedSources] = useState<Set<string>>(() => new Set());
-  const [failedSource, setFailedSource] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
-
-  useLayoutEffect(() => {
-    closeRef.current = onClose;
-  }, [onClose]);
-
-  const navigate = useCallback((step: -1 | 1) => {
-    setIndex((value) => wrappedImageIndex(value, step, items.length));
-    setFailedSource(null);
-  }, [items.length]);
-
-  useEffect(() => {
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialogRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      const action = previewKeyAction(event.key, items.length);
-      if (action) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (action === "close") closeRef.current();
-        else navigate(action === "previous" ? -1 : 1);
-        return;
-      }
-      if (event.key !== "Tab") return;
-      const dialog = dialogRef.current;
-      if (!dialog) return;
-      const focusable = [...dialog.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      )];
-      if (focusable.length === 0) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && (document.activeElement === dialog || document.activeElement === first)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      previousFocus?.focus();
-    };
-  }, [items.length, navigate]);
-
-  const loaded = loadedSources.has(current.src);
-  const failed = failedSource === current.src;
-  const retry = () => {
-    setFailedSource(null);
-    setLoadedSources((sources) => {
-      const next = new Set(sources);
-      next.delete(current.src);
-      return next;
-    });
-    setAttempt((value) => value + 1);
-  };
-
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm sm:p-6"
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-    >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("attach.previewAria", { name: current.name })}
-        tabIndex={-1}
-        className="animate-pop-in flex h-full max-h-[900px] w-full max-w-[1200px] flex-col overflow-hidden rounded-2xl border border-white/15 bg-black/70 shadow-2xl outline-none"
-      >
-        <header className="flex shrink-0 items-center justify-between gap-4 border-b border-white/10 bg-black/45 px-4 py-3">
-          <div className="min-w-0">
-            <div className="truncate text-[13px] font-medium text-white">{current.name}</div>
-            <div className="text-[11px] text-white/50">
-              {items.length > 1
-                ? t("attach.position", { index: index + 1, count: items.length })
-                : t("attach.imagePreview")}
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <CopyImageButton key={current.src} src={current.src} name={current.name} />
-            {current.downloadUrl && (
-              <a
-                href={current.downloadUrl}
-                download={current.downloadName ?? canonicalDownloadFilename({ fallback: current.name, source: current.downloadUrl })}
-                className="flex size-9 items-center justify-center rounded-lg text-white/65 hover:bg-white/10 hover:text-white"
-                aria-label={t("attach.downloadAria", { name: current.name })}
-                title={t("attach.download")}
-              >
-                <Download size={17} />
-              </a>
-            )}
-            {current.openUrl && (
-              <a
-                href={current.openUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="flex size-9 items-center justify-center rounded-lg text-white/65 hover:bg-white/10 hover:text-white"
-                aria-label={t("attach.openOriginalAria", { name: current.name })}
-                title={t("attach.openOriginal")}
-              >
-                <ExternalLink size={17} />
-              </a>
-            )}
-            <button
-              onClick={onClose}
-              className="flex size-9 items-center justify-center rounded-lg text-white/65 hover:bg-white/10 hover:text-white"
-              aria-label={t("attach.close")}
-            >
-              <X size={19} />
-            </button>
-          </div>
-        </header>
-        <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4 sm:p-8">
-          {!loaded && !failed && (
-            <div className="absolute inset-4 flex animate-pulse items-center justify-center rounded-xl bg-white/[0.055] sm:inset-8" role="status">
-              <span className="flex items-center gap-2 text-[13px] text-white/55">
-                <LoaderCircle size={17} className="animate-spin" /> {t("attach.imageLoading")}
-              </span>
-            </div>
-          )}
-          {failed ? (
-            <div className="flex flex-col items-center gap-3 text-white/60" role="alert">
-              <ImageOff size={34} />
-              <span className="text-[13px]">{t("attach.imageFailed")}</span>
-              <button
-                type="button"
-                onClick={retry}
-                className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-[12px] text-white hover:bg-white/15"
-              >
-                <RotateCcw size={13} /> {t("chat.retry")}
-              </button>
-            </div>
-          ) : (
-            <img
-              key={`${current.src}:${attempt}`}
-              src={current.src}
-              alt={current.name}
-              onLoad={() => setLoadedSources((sources) => new Set(sources).add(current.src))}
-              onError={() => setFailedSource(current.src)}
-              className={cn(
-                "block max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-150",
-                loaded ? "opacity-100" : "opacity-0",
-              )}
-            />
-          )}
-          {items.length > 1 && (
-            <>
-              <button
-                type="button"
-                onClick={() => navigate(-1)}
-                aria-label={t("attach.previous")}
-                className="absolute left-2 top-1/2 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white/80 backdrop-blur-sm hover:bg-black/75 hover:text-white sm:left-4"
-              >
-                <ChevronLeft size={21} />
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate(1)}
-                aria-label={t("attach.next")}
-                className="absolute right-2 top-1/2 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white/80 backdrop-blur-sm hover:bg-black/75 hover:text-white sm:right-4"
-              >
-                <ChevronRight size={21} />
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-    </div>,
-    document.body,
-  );
-}
+export const LazyAttachmentPreviewDialog = lazyScreen(
+  "AttachmentPreviewDialog",
+  async () => (await import("./AttachmentPreviewDialog")).AttachmentPreviewDialog,
+);
 
 export function AttachmentThumbnail({
   image,
@@ -652,12 +448,20 @@ export function AttachmentThumbnail({
   className,
   eager = false,
   explainRefusal = false,
+  whole = false,
+  fullButton = false,
 }: {
   image: PreviewImage;
-  onPreview: () => void;
+  /** A click or Enter on the picture (`full` false), or the full-view button (`full` true); gets what was clicked, so a
+   * pane can give focus back to it. */
+  onPreview: (opener: HTMLElement, full: boolean) => void;
   className?: string;
   eager?: boolean;
   explainRefusal?: boolean;
+  /** The box takes the picture's own shape, so none of it is cropped. */
+  whole?: boolean;
+  /** The corner button opens the picture filling the window. */
+  fullButton?: boolean;
 }) {
   // Callers key this by src: resetting in an effect races a cached image's onLoad, which can fire before the effect
   // runs.
@@ -665,10 +469,12 @@ export function AttachmentThumbnail({
   const [attempt, setAttempt] = useState(0);
   const [outsideWorkspace, setOutsideWorkspace] = useState(false);
   const [ratio, setRatio] = useState<number | null>(null);
+  const [size, setSize] = useState<{ width: number; height: number } | null>(null);
+  const sized: CSSProperties | undefined = ratio ? { aspectRatio: String(ratio), ...(size ? { "--image-w": `${size.width}px`, "--image-h": `${size.height}px` } : {}) } : undefined;
 
   return (
     <span
-      style={ratio ? { aspectRatio: String(ratio) } : undefined}
+      style={sized}
       className={cn("group/image relative block aspect-[4/3] min-w-0 overflow-hidden rounded-xl border border-hairline/40 bg-inset", className)}
     >
       {state === "loading" && <ImageLoading name={image.name} className="absolute inset-0 bg-raised/65" />}
@@ -710,12 +516,12 @@ export function AttachmentThumbnail({
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            if (state === "ready") onPreview();
+            if (state === "ready") onPreview(event.currentTarget, false);
           }}
           onKeyDown={(event) => {
             if (state === "ready" && (event.key === "Enter" || event.key === " ")) {
               event.preventDefault();
-              onPreview();
+              onPreview(event.currentTarget, false);
             }
           }}
           className="absolute inset-0 block size-full cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60 aria-disabled:cursor-default"
@@ -730,7 +536,10 @@ export function AttachmentThumbnail({
             fetchPriority={eager ? "high" : undefined}
             onLoad={(event) => {
               const { naturalWidth, naturalHeight } = event.currentTarget;
-              if (naturalWidth > 0 && naturalHeight > 0) setRatio(Math.min(Math.max(naturalWidth / naturalHeight, 0.6), 2.4));
+              if (naturalWidth > 0 && naturalHeight > 0) {
+                setRatio(whole ? naturalWidth / naturalHeight : Math.min(Math.max(naturalWidth / naturalHeight, 0.6), 2.4));
+                setSize({ width: naturalWidth, height: naturalHeight });
+              }
               setState("ready");
             }}
             onError={() => {
@@ -738,14 +547,25 @@ export function AttachmentThumbnail({
               if (explainRefusal) void messageImageOutsideWorkspace(image.src).then(setOutsideWorkspace);
             }}
             className={cn(
-              "block size-full object-cover transition duration-200 group-hover/image:scale-[1.015]",
+              "block size-full object-cover brightness-[0.85] transition duration-200 group-hover/image:scale-[1.015] group-hover/image:brightness-100 group-focus-within/image:brightness-100",
               state === "ready" ? "opacity-100" : "opacity-0",
             )}
           />
-          <span className="absolute right-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity group-hover/image:opacity-100 group-focus-within/image:opacity-100">
+          {!fullButton && <span className="absolute end-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity group-hover/image:opacity-100 group-focus-within/image:opacity-100">
             <Maximize2 size={13} />
-          </span>
+          </span>}
         </span>
+      )}
+      {fullButton && state === "ready" && (
+        <button
+          type="button"
+          onClick={(event) => { event.preventDefault(); event.stopPropagation(); onPreview(event.currentTarget, true); }}
+          aria-label={t("media.fullViewAria", { name: image.name })}
+          title={t("media.fullView")}
+          className="absolute end-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity hover:bg-black/75 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 group-hover/image:opacity-100 group-focus-within/image:opacity-100 motion-reduce:transition-none"
+        >
+          <Maximize2 size={13} />
+        </button>
       )}
     </span>
   );
@@ -767,21 +587,38 @@ export function AttachedImageGallery({
     const image = previewImage(path, name);
     return image ? [image] : [];
   }), [paths]);
-  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [dialogQueue, setDialogQueue] = useState<{ images: PreviewImage[]; initialIndex: number } | null>(null);
+  const besideChat = useMediaBesideChat();
+  const transcriptQueue = useTranscriptImageQueue();
   if (images.length === 0) return null;
+  const queueFor = (index: number) => {
+    const target = images[index];
+    return resolvePreviewQueue(transcriptQueue, {
+      kind: "attach",
+      matchKey: target.src,
+      image: target,
+      fallbackImages: images,
+    });
+  };
+  const open = (index: number, opener: HTMLElement, full: boolean) => {
+    const queue = queueFor(index);
+    if (!besideChat({ kind: "image", image: queue.images[queue.initialIndex] ?? images[index], images: queue.images, initialIndex: queue.initialIndex }, opener, full)) {
+      setDialogQueue(queue);
+    }
+  };
   return (
     <>
       <div className={cn("mb-2 grid max-w-full gap-2", imageGalleryLayout(images.length), className)}>
         {images.map((image, index) => (
-          <AttachmentThumbnail key={`${image.src}:${index}`} image={image} onPreview={() => setSelectedIndex(index)} eager={eager} />
+          <AttachmentThumbnail key={`${image.src}:${index}`} image={image} onPreview={(opener, full) => open(index, opener, full)} fullButton eager={eager} />
         ))}
       </div>
-      {selectedIndex !== null && images[selectedIndex] && (
-        <AttachmentPreviewDialog
-          image={images[selectedIndex]}
-          images={images}
-          initialIndex={selectedIndex}
-          onClose={() => setSelectedIndex(null)}
+      {dialogQueue && dialogQueue.images.length > 0 && (
+        <LazyAttachmentPreviewDialog
+          image={dialogQueue.images[dialogQueue.initialIndex] ?? dialogQueue.images[0]!}
+          images={dialogQueue.images}
+          initialIndex={dialogQueue.initialIndex}
+          onClose={() => setDialogQueue(null)}
         />
       )}
     </>
@@ -793,6 +630,7 @@ export function MarkdownImagePreview({
   name,
   openUrl,
   message,
+  queueMessageId,
   filePath,
   sourceOffset,
 }: {
@@ -800,13 +638,17 @@ export function MarkdownImagePreview({
   name: string;
   openUrl?: string;
   message?: MessageAttachmentContext;
+  queueMessageId?: string;
   filePath?: string;
   sourceOffset?: number;
 }) {
-  const [open, setOpen] = useState(false);
+  const [dialogQueue, setDialogQueue] = useState<{ images: PreviewImage[]; initialIndex: number } | null>(null);
+  const besideChat = useMediaBesideChat();
+  const transcriptQueue = useTranscriptImageQueue();
   const containerRef = useRef<HTMLSpanElement>(null);
   const threadId = message?.threadId;
   const messageId = message?.messageId;
+  const effectiveMessageId = messageId ?? queueMessageId;
   const localSourceOffset = typeof sourceOffset === "number" && Number.isSafeInteger(sourceOffset) && sourceOffset >= 0
     ? sourceOffset
     : null;
@@ -816,7 +658,12 @@ export function MarkdownImagePreview({
   const localImageKey = localMessageImage ? `${threadId}\u0000${messageId}\u0000${localSourceOffset}` : null;
   const [visibleLocalImageKey, setVisibleLocalImageKey] = useState<string | null>(null);
   const external = !filePath && isExternalImageSource(src);
+  const [prevThreadId, setPrevThreadId] = useState(threadId);
   const [approvedExternalSource, setApprovedExternalSource] = useState<string | null>(null);
+  if (prevThreadId !== threadId) {
+    setPrevThreadId(threadId);
+    if (approvedExternalSource !== null) setApprovedExternalSource(null);
+  }
 
   useEffect(() => {
     if (!localImageKey) return;
@@ -835,8 +682,9 @@ export function MarkdownImagePreview({
     return () => observer.disconnect();
   }, [localImageKey]);
 
-  const shouldLoadLocalImage = localMessageImage && (visibleLocalImageKey === localImageKey || open);
-  const externalAllowed = !external || approvedExternalSource === src;
+  const shouldLoadLocalImage = localMessageImage && (visibleLocalImageKey === localImageKey || Boolean(dialogQueue));
+  const externalAllowed = !external || approvedExternalSource === src || Boolean(transcriptQueue?.isExternalApproved(src, effectiveMessageId));
+  const externalHost = external && !externalAllowed ? externalImageHost(src) : null;
   const visibleSource = externalAllowed
     ? localMessageImage
       ? shouldLoadLocalImage && filePath && threadId && messageId && localSourceOffset !== null
@@ -853,6 +701,14 @@ export function MarkdownImagePreview({
       ? canonicalDownloadFilename({ fallback: name, source: filePath })
       : undefined,
   };
+  const queue = () =>
+    resolvePreviewQueue(transcriptQueue, {
+      messageId: effectiveMessageId,
+      kind: "md",
+      matchKey: localSourceOffset !== null ? String(localSourceOffset) : "",
+      sourceUrl: src,
+      image,
+    });
   return (
     <>
       <span ref={containerRef} className="my-2 block w-[min(36rem,70vw)] max-w-full">
@@ -860,14 +716,15 @@ export function MarkdownImagePreview({
           <span className="flex aspect-[4/3] max-h-96 flex-col items-center justify-center gap-2 rounded-xl border border-hairline/40 bg-inset px-4 text-center text-[12px] text-ink-secondary">
             <ImageOff size={20} />
             <span>{t("attach.externalHidden")}</span>
-            <button type="button" className="rounded-md border border-hairline/50 bg-panel px-2.5 py-1 text-ink hover:bg-raised" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setApprovedExternalSource(src); }}>{t("attach.loadImage")}</button>
+            {externalHost && <span className="max-w-full break-all text-ink-tertiary">{externalHost}</span>}
+            <button type="button" className="rounded-md border border-hairline/50 bg-panel px-2.5 py-1 text-ink hover:bg-raised" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setApprovedExternalSource(src); transcriptQueue?.approveExternal(src, effectiveMessageId); }}>{t("attach.loadImage")}</button>
           </span>
         ) : filePath && (!threadId || !messageId || localSourceOffset === null) ? (
           <span className="flex aspect-[4/3] max-h-96 items-center justify-center gap-2 rounded-xl border border-hairline/40 bg-inset text-[12px] text-ink-secondary" role="alert">
             <ImageOff size={17} /> {t("attach.oldImage")}
           </span>
         ) : visibleSource ? (
-          <AttachmentThumbnail key={image.src} image={image} onPreview={() => setOpen(true)} className="max-h-96" eager explainRefusal={localMessageImage} />
+          <AttachmentThumbnail key={image.src} image={image} onPreview={(opener, full) => { const q = queue(); if (!besideChat({ kind: "image", image: q.images[q.initialIndex] ?? image, images: q.images, initialIndex: q.initialIndex, message }, opener, full)) setDialogQueue(q); }} fullButton className="max-h-96" eager explainRefusal={localMessageImage} />
         ) : (
           <ImageLoading name={name} className="aspect-[4/3] max-h-96 rounded-xl border border-hairline/40 bg-inset" />
         )}
@@ -877,26 +734,34 @@ export function MarkdownImagePreview({
           </a>
         )}
       </span>
-      {open && visibleSource && <AttachmentPreviewDialog image={image} onClose={() => setOpen(false)} />}
+      {dialogQueue && visibleSource && (
+        <LazyAttachmentPreviewDialog
+          image={dialogQueue.images[dialogQueue.initialIndex] ?? image}
+          images={dialogQueue.images}
+          initialIndex={dialogQueue.initialIndex}
+          onClose={() => setDialogQueue(null)}
+        />
+      )}
     </>
   );
 }
 
-export function AttachedFileChip({ file, message, linked = false, compact = false, className, note }: {
+export function AttachedFileChip({ file, message, linked = false, compact = false, className, note, icon }: {
   file: TranscriptFileAttachment & { shownPath?: string };
   message?: MessageAttachmentContext;
   linked?: boolean;
   compact?: boolean;
   className?: string; note?: string; // note: a quiet word after the name, such as the conversation it came from
+  icon?: ReactNode; // in place of the file-type icon, such as a picture's thumbnail
 }) {
   const save = useLocalFileSave(file.path, file.name, message);
   const preview = useHtmlPreview(file.path, file.name, message, file.shownPath);
   const failed = save.state === "failed";
-  if (compact) return <CompactFileChip file={file} message={message} linked={linked} save={save} preview={preview} className={className} />;
+  if (compact) return <CompactFileChip file={file} message={message} linked={linked} save={save} preview={preview} className={className} icon={icon} />;
   if (!message || (!file.private && !linked)) {
     return (
       <div title={t("attach.legacyFile", { name: file.name })} className={cn("flex max-w-[280px] items-center gap-2 overflow-hidden rounded-lg border border-hairline/40 bg-inset/70 px-2.5 py-2 text-[12px] text-ink-secondary", className)}>
-        <FileText size={14} className="shrink-0" aria-hidden="true" />
+        <FileTypeIcon name={file.name} size={14} />
         <span className="min-w-0 flex-1 truncate text-ink">{file.name}</span>
         <span className="text-[11px]">{t("attach.unavailable")}</span>
       </div>
@@ -905,7 +770,7 @@ export function AttachedFileChip({ file, message, linked = false, compact = fals
   return (
     <div
       title={save.state === "saved" && save.savedTo ? t("attach.savedTo", { path: save.savedTo }) : file.name}
-      className={cn("max-w-[280px] overflow-hidden rounded-lg border border-hairline/40 bg-inset/70 text-[12px] text-ink-secondary", className)}
+      className={cn("max-w-full sm:max-w-[280px] overflow-hidden rounded-lg border border-hairline/40 bg-inset/70 text-[12px] text-ink-secondary", className)}
     >
       <div className="flex items-center pe-1">
         <button
@@ -913,7 +778,7 @@ export function AttachedFileChip({ file, message, linked = false, compact = fals
           {...chipNameAction(preview, save, file.name, save.retryable)}
           className="flex min-h-10 min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left transition-colors hover:bg-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60 disabled:cursor-wait disabled:hover:bg-transparent"
         >
-          <FileText size={14} className="shrink-0" aria-hidden="true" />
+          {icon ?? <FileTypeIcon name={file.name} size={14} />}
           <span className="min-w-0 flex-1 truncate text-ink">{file.name}</span>{note && <span className="min-w-0 max-w-[45%] shrink truncate text-[11px] text-ink-tertiary">{note}</span>}
           {preview.opens ? <Eye size={13} className="shrink-0" /> : save.state === "saving" ? (
             <LoaderCircle size={13} className="shrink-0 animate-spin" />
@@ -943,7 +808,11 @@ export function AttachedFileChip({ file, message, linked = false, compact = fals
               : saveFailureText(save)}
           {failed && save.outsideWorkspace && (
             <div className="mt-1 flex flex-wrap items-center gap-x-1.5">
-              <OutsideWorkspaceFile filePath={file.shownPath ?? file.path} />
+              <OutsideWorkspaceFile
+                filePath={file.shownPath ?? file.path}
+                onOpenOutside={save.canOpenOutside ? () => void save.save({ allowOutsideWorkspace: true }) : undefined}
+                openOutsideLabel={t("attach.saveOutsideFile")}
+              />
             </div>
           )}
         </div>
@@ -952,22 +821,23 @@ export function AttachedFileChip({ file, message, linked = false, compact = fals
   );
 }
 
-const FILE_CHIP = "inline-flex h-7 max-w-[16rem] items-center rounded-full bg-ink/[0.06] text-[13px] leading-none text-ink-secondary";
+const FILE_CHIP = "inline-flex h-7 max-w-full sm:max-w-[16rem] items-center rounded-full bg-ink/[0.06] text-[13px] leading-none text-ink-secondary";
 
-function CompactFileChip({ file, message, linked, save, preview, className }: {
+function CompactFileChip({ file, message, linked, save, preview, className, icon = <FileTypeIcon name={file.name} size={14} /> }: {
   file: TranscriptFileAttachment & { shownPath?: string };
   message?: MessageAttachmentContext;
   linked: boolean;
   save: ReturnType<typeof useLocalFileSave>;
   preview: ReturnType<typeof useHtmlPreview>;
   className?: string;
+  icon?: ReactNode;
 }) {
   const failed = save.state === "failed";
   const name = <span dir="auto" className="min-w-0 truncate text-ink [unicode-bidi:isolate]">{file.name}</span>;
   if (!message || (!file.private && !linked)) {
     return (
       <span title={t("attach.legacyFile", { name: file.name })} className={cn(FILE_CHIP, "gap-1.5 px-2.5", className)}>
-        <FileText size={14} className="shrink-0" aria-hidden="true" />
+        {icon}
         {name}
         <span className="shrink-0 text-[12px]">{t("attach.unavailable")}</span>
       </span>
@@ -982,9 +852,9 @@ function CompactFileChip({ file, message, linked, save, preview, className }: {
         <button
           type="button"
           {...chipNameAction(preview, save, file.name, save.retryable)}
-          className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-full ps-2.5 pe-2 transition-colors hover:bg-ink/[0.06] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-wait"
+          className="inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-full ps-2.5 pe-2 transition-colors hover:bg-ink/[0.06] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-wait"
         >
-          <FileText size={14} className="shrink-0" aria-hidden="true" />
+          {icon}
           {name}
           {preview.opens ? <Eye size={13} className="shrink-0" aria-hidden="true" /> : save.state === "saving" ? (
             <LoaderCircle size={13} className="shrink-0 animate-spin" aria-hidden="true" />
@@ -1003,7 +873,13 @@ function CompactFileChip({ file, message, linked, save, preview, className }: {
         <span role={failed ? "alert" : "status"} className={cn("px-2.5 text-[12px]", failed ? "text-danger" : "text-ink-secondary")}>
           {save.state === "saving" ? t("attach.downloading") : saveFailureText(save)}
           {failed && save.outsideWorkspace && (
-            <span className="ms-1.5 inline-flex flex-wrap items-center gap-x-1.5"><OutsideWorkspaceFile filePath={file.shownPath ?? file.path} /></span>
+            <span className="ms-1.5 inline-flex flex-wrap items-center gap-x-1.5">
+              <OutsideWorkspaceFile
+                filePath={file.shownPath ?? file.path}
+                onOpenOutside={save.canOpenOutside ? () => void save.save({ allowOutsideWorkspace: true }) : undefined}
+                openOutsideLabel={t("attach.saveOutsideFile")}
+              />
+            </span>
           )}
         </span>
       )}

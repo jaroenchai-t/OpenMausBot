@@ -106,6 +106,20 @@ async function until<T>(probe: () => Promise<T> | T, what: string, timeoutMs = 3
     expect(await current()).toBe(room.threadId);
     await ui("screenshot", "--out", join(evidenceDir, "room-feed-thread.png"));
 
+    const revisitRoom = async () => {
+      await evaluate(`document.querySelector('[data-sidebar-bot-row="${basil.id}"]').click(); true`);
+      await until(() => evaluate("!document.querySelector('[data-room-feed], [data-thread-panel]')"), "leaving the room");
+      await evaluate(`document.querySelector('[data-sidebar-group-row="${room.id}"]').click(); true`);
+      await until(() => evaluate(`Boolean(document.querySelector('[data-room-feed="${room.id}"]'))`), "returning to the room");
+    };
+    await revisitRoom();
+    await until(() => evaluate(`Boolean(document.querySelector('[data-thread-panel="${opened}"]'))`), "the last viewed thread beside the feed");
+    expect(await current()).toBe(room.threadId);
+    await evaluate("document.querySelector(`[data-thread-panel] button[aria-label='Close thread']`).click(); true");
+    await until(() => evaluate("!document.querySelector('[data-thread-panel]')"), "the thread panel to close");
+    await revisitRoom();
+    expect(await evaluate("Boolean(document.querySelector('[data-thread-panel]'))")).toBe(false);
+
     await browse("click", "[data-room-feed-composer] textarea");
     await browse("type", "[data-room-feed-composer] textarea", "Draft the outage email");
     await browse("press", "Enter");
@@ -175,7 +189,14 @@ async function until<T>(probe: () => Promise<T> | T, what: string, timeoutMs = 3
     await api("POST", `/api/bots/${basil.id}/messages`, { text: "Check the invoices" });
     await idle();
     const inboxOpen = () => evaluate("Boolean(document.querySelector('[data-inbox-panel=\"side\"]'))");
-    const toggleInbox = () => evaluate("document.querySelector('[data-sidebar-inbox]').click(); true");
+    // Simple's sidebar folded to its rail of faces has no Inbox button; the Inbox's own shortcut opens and closes it there.
+    const toggleInbox = () => evaluate(`(() => {
+      const button = document.querySelector('[data-sidebar-inbox]');
+      if (button) { button.click(); return true; }
+      const mac = /Mac/.test(navigator.userAgent);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "E", code: "KeyE", shiftKey: true, metaKey: mac, ctrlKey: !mac, bubbles: true }));
+      return true;
+    })()`);
     if (!(await inboxOpen())) await toggleInbox();
     await until(() => evaluate("[...document.querySelectorAll('[data-inbox-panel] button[aria-label]')].some((b) => b.getAttribute('aria-label').includes('Basil'))"), "Basil's thread in the Inbox");
     await evaluate("[...document.querySelectorAll('[data-inbox-panel] button[aria-label]')].find((b) => b.getAttribute('aria-label').includes('Basil')).click(); true");

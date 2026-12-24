@@ -29,6 +29,7 @@ describe("usage formatting", () => {
     expect(formatTokens(950)).toBe("950");
     expect(formatTokens(12_400)).toBe("12.4k");
     expect(formatTokens(120_000)).toBe("120k");
+    expect(formatTokens(999_500)).toBe("1M");
     expect(formatTokens(2_300_000)).toBe("2.3M");
   });
 
@@ -128,8 +129,21 @@ describe("usage formatting", () => {
 
   it("captions cost by billing", () => {
     expect(costCaption("subscription")).toMatch(/not billed/);
+    expect(costCaption("local")).toMatch(/local model, not billed/);
     expect(costCaption("metered")).toMatch(/API key/);
+    expect(costCaption("mixed")).toMatch(/reported/);
     expect(costCaption(undefined)).toMatch(/reported/);
+  });
+
+  it("preserves billing in sumUsage when uniform and marks mixed across differing cost-bearing tasks", () => {
+    expect(sumUsage([
+      { input: 5, output: 5, costUsd: 0.05, turns: 1, billing: "metered" },
+      { input: 5, output: 5, costUsd: null, turns: 1, billing: "local" },
+    ]).billing).toBe("metered");
+    expect(sumUsage([
+      { input: 5, output: 5, costUsd: 0.05, turns: 1, billing: "metered" },
+      { input: 5, output: 5, costUsd: 0.02, turns: 1, billing: "local" },
+    ]).billing).toBe("mixed");
   });
 
   it("keeps aggregate token counters distinct from input-only chat chips", () => {

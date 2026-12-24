@@ -2,19 +2,30 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream,
   linkSync,
+  lstatSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { link, open, unlink } from "node:fs/promises";
+import { link, lstat, open, unlink } from "node:fs/promises";
+import type { ReadStream } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { FILE_MAX_BYTES, PREVIEW_MAX_BYTES } from "../shared/upload-limits.ts";
 import { DATA_DIR } from "./config.ts";
+import { userErrorThrown } from "./user-errors.ts";
 import { dropKeptOriginals, dropOrphanKeptOriginals, keepUploadedOriginal, keptOriginalsBytes } from "./attachment-originals.ts";
+import {
+  attachmentStreamOptions,
+  digestContainedFile,
+  isContainedRegularFile,
+  readContainedBytes,
+  readContainedBytesSync,
+  resolveContainedAttachment,
+  resolveContainedAttachmentSync,
+} from "./attachment-containment.ts";
 import { boxUploadsDir } from "./bot-box/plan.ts";
 
 export { FILE_MAX_BYTES, PREVIEW_MAX_BYTES } from "../shared/upload-limits.ts";
@@ -193,17 +204,22 @@ function dropBoxUploadCopies(names: readonly string[], dataDir = DATA_DIR): void
   if (!names.length) return;
   const root = join(dataDir, "box-uploads");
   const dirs = (path: string) => { try { return readdirSync(path); } catch { return []; } };
+  // One listing of each folder for every name at once: a folder per conversation times a name each was minutes of work
+  // when a delete took thousands of uploads.
+  const going = new Set(names);
   for (const bot of dirs(root)) {
     for (const thread of dirs(join(root, bot))) {
-      for (const name of names) {
-        try { rmSync(join(boxUploadsDir(dataDir, bot, thread), name), { force: true }); } catch { /* best effort: a file still in use stays */ }
+      const folder = boxUploadsDir(dataDir, bot, thread);
+      for (const name of dirs(folder)) {
+        if (!going.has(name)) continue;
+        try { rmSync(join(folder, name), { force: true }); } catch { /* best effort: a file still in use stays */ }
       }
     }
   }
 }
 
-/** Every removal of a file saveImage/saveFile created must come through here, or the cache overcounts and rejects uploads. */
-export function deleteAttachment(path: string): void {
+/** True when the upload is gone (removed now or already); an upload still on disk (a busy file on Windows) stays. */
+function unlinkAttachment(path: string): boolean {
   try {
     const size = committedAttachmentBytes !== null ? statSync(path).size : 0;
     unlinkSync(path);
@@ -211,16 +227,26 @@ export function deleteAttachment(path: string): void {
       committedAttachmentBytes = Math.max(0, committedAttachmentBytes - size);
     }
   } catch (error) {
-    // An upload still on disk (a busy file on Windows) keeps its box copies; one already gone loses them.
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
   }
-  if (resolve(dirname(path)) === resolve(ATTACHMENTS_DIR)) {
-    dropBoxUploadCopies([basename(path)]);
-    dropKeptOriginals([basename(path)]);
-  }
+  return true;
 }
 
-/** Settings → General: what the store holds against its ceiling, rescanned so files removed outside the app count. */
+/** Every removal of a file saveImage/saveFile created must come through here, or the cache overcounts and rejects uploads. */
+export function deleteAttachment(path: string): void {
+  deleteAttachments([path]);
+}
+
+/** deleteAttachment for many files at once. An upload still on disk keeps its box copies; one gone loses them. A path
+ * outside the attachments folder is not ours to remove, so it is left alone before anything is unlinked. */
+export function deleteAttachments(paths: readonly string[]): void {
+  const ours = paths.filter((path) => resolve(dirname(path)) === resolve(ATTACHMENTS_DIR));
+  const gone = ours.filter((path) => unlinkAttachment(path)).map((path) => basename(path));
+  dropBoxUploadCopies(gone);
+  dropKeptOriginals(gone);
+}
+
+/** Settings → Data → Storage: what the store holds against its ceiling, rescanned so files removed outside the app count. */
 export function attachmentStorageUsage(): { usedBytes: number; maxBytes: number } {
   invalidateAttachmentAccounting();
   return { usedBytes: committedBytes() + keptOriginalsBytes(), maxBytes: ATTACHMENTS_MAX_BYTES };
@@ -317,9 +343,9 @@ class AttachmentReservation {
       available = ATTACHMENTS_MAX_BYTES - committedBytes() - reservedAttachmentBytes;
     }
     if (available < required) {
-      throw statusError(
-        507,
-        `attachments storage is full (${formatStoreLimit(ATTACHMENTS_MAX_BYTES)} limit)${clearOffered ? ". Clear old attachments in Settings → General." : ""}`,
+      throw Object.assign(
+        userErrorThrown(clearOffered ? "serverError.attachment.storageFullClear" : "serverError.attachment.storageFull", { limit: formatStoreLimit(ATTACHMENTS_MAX_BYTES) }),
+        { status: 507 },
       );
     }
     const granted = Math.min(preferred, available);
@@ -370,7 +396,7 @@ const KNOWN_ATTACHMENT_EXTENSIONS = Array.from(
 
 function statSizeIfFile(path: string): number | null {
   try {
-    const stat = statSync(path);
+    const stat = lstatSync(path);
     return stat.isFile() ? stat.size : null;
   } catch {
     return null;
@@ -488,7 +514,9 @@ export async function saveFile(
         bytes += chunk.byteLength;
       }
       if (bytes === 0) throw statusError(400, "empty file");
-      if (statSync(existing).size !== bytes || await digestFile(existing) !== incomingHash.digest("hex")) {
+      const existingFile = await digestContainedFile(ATTACHMENTS_DIR, existing, bytes);
+      if (!existingFile) throw statusError(409, "attachment target exists and is not a regular file");
+      if (existingFile.size !== bytes || existingFile.sha256 !== incomingHash.digest("hex")) {
         throw statusError(409, "uploadId was already used for different file bytes");
       }
       return { path: existing, name, mime: normalized, bytes };
@@ -534,7 +562,9 @@ export async function saveFile(
         await unlink(partialPath);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (statSync(path).size !== bytes || await digestFile(path) !== await digestFile(partialPath)) {
+        const existingFile = await digestContainedFile(ATTACHMENTS_DIR, path, bytes);
+        if (!existingFile) throw statusError(409, "attachment target exists and is not a regular file");
+        if (existingFile.size !== bytes || existingFile.sha256 !== await digestFile(partialPath)) {
           throw statusError(409, "uploadId was already used for different file bytes");
         }
         await unlink(partialPath);
@@ -558,17 +588,37 @@ export async function saveFile(
  * upload (507 when it is full), written under a partial name cleanup knows, never over a file already here, and never
  * leaving a partial file behind. `stored`: false when the same file was here already. */
 export async function saveNamedAttachment(name: string, chunks: AsyncIterable<Uint8Array>, expectedBytes?: number): Promise<{ stored: boolean }> {
+  // Security: the name arrives from another computer, and this join is the only thing between it and the data folder.
+  if (!name || name === "." || name === ".." || name !== basename(name) || name.includes("/") || name.includes("\\")) {
+    throw statusError(400, "name must be a filename, not a path");
+  }
   if (expectedBytes !== undefined && expectedBytes > FILE_MAX_BYTES) throw statusError(413, `attachments are limited to ${FILE_MAX_BYTES} bytes`);
   ensureAttachmentsDir();
   const path = join(ATTACHMENTS_DIR, name);
-  if (statSizeIfFile(path) !== null) {
+  let existing: Awaited<ReturnType<typeof lstat>> | null = null;
+  try {
+    existing = await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (existing) {
+    if (!existing.isFile()) throw statusError(409, "attachment target exists and is not a regular file");
     // A retried move already owns these bytes. Drain its request without reserving another copy at a full store.
     let bytes = 0;
     for await (const chunk of chunks) {
       bytes += chunk.byteLength;
       if (bytes > FILE_MAX_BYTES) throw statusError(413, `attachments are limited to ${FILE_MAX_BYTES} bytes`);
     }
-    if (statSizeIfFile(path) === null) throw statusError(409, "The attachment was removed during the retry. Retry the upload.");
+    let after: Awaited<ReturnType<typeof lstat>>;
+    try {
+      after = await lstat(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw statusError(409, "The attachment was removed during the retry. Retry the upload.");
+      }
+      throw error;
+    }
+    if (!after.isFile()) throw statusError(409, "attachment target exists and is not a regular file");
     return { stored: false };
   }
   const partialPath = join(ATTACHMENTS_DIR, `.openmaus-upload-${randomUUID()}-${randomUUID()}.partial`);
@@ -584,7 +634,12 @@ export async function saveNamedAttachment(name: string, chunks: AsyncIterable<Ui
       const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       if (bytes + chunk.byteLength > FILE_MAX_BYTES) throw statusError(413, `attachments are limited to ${FILE_MAX_BYTES} bytes`);
       reservation.ensure(bytes + chunk.byteLength);
-      await file.write(chunk);
+      let offset = 0;
+      while (offset < chunk.byteLength) {
+        const result = await file.write(chunk, offset, chunk.byteLength - offset, null);
+        if (result.bytesWritten === 0) throw new Error("file write made no progress");
+        offset += result.bytesWritten;
+      }
       bytes += chunk.byteLength;
     }
     await file.close();
@@ -592,7 +647,11 @@ export async function saveNamedAttachment(name: string, chunks: AsyncIterable<Ui
     const accountingVersion = attachmentAccountingVersion;
     try { await link(partialPath, path); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return { stored: false };
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        const raced = await lstat(path).catch(() => null);
+        if (raced?.isFile()) return { stored: false };
+        throw statusError(409, "attachment target exists and is not a regular file");
+      }
       throw error;
     }
     addCommittedBytes(bytes, accountingVersion);
@@ -618,7 +677,8 @@ export function saveImage(bytes: Buffer, mime: string, requestedUploadId?: strin
   ensureAttachmentsDir();
   const existing = uploadId ? committedPathForUpload(uploadId, ext) : null;
   if (existing) {
-    const saved = readFileSync(existing);
+    const saved = readContainedBytesSync(ATTACHMENTS_DIR, existing);
+    if (!saved) throw statusError(409, "attachment target exists and is not a regular file");
     if (!saved.equals(bytes)) {
       throw statusError(409, "uploadId was already used for different image bytes");
     }
@@ -640,7 +700,8 @@ export function saveImage(bytes: Buffer, mime: string, requestedUploadId?: strin
       addCommittedBytes(bytes.byteLength);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const saved = readFileSync(path);
+      const saved = readContainedBytesSync(ATTACHMENTS_DIR, path);
+      if (!saved) throw statusError(409, "attachment target exists and is not a regular file");
       if (!saved.equals(bytes)) {
         throw statusError(409, "uploadId was already used for different image bytes");
       }
@@ -695,7 +756,8 @@ export function saveAudio(bytes: Buffer, mime: string): SavedAttachment {
       addCommittedBytes(bytes.byteLength);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const saved = readFileSync(path);
+      const saved = readContainedBytesSync(ATTACHMENTS_DIR, path);
+      if (!saved) throw statusError(409, "attachment target exists and is not a regular file");
       if (!saved.equals(bytes)) {
         throw Object.assign(new Error("audio destination already exists with different bytes"), { status: 409 });
       }
@@ -731,23 +793,68 @@ export async function saveImageUpload(
 
 export function attachmentExists(name: string): boolean {
   if (!/^[A-Za-z0-9-]+\.(png|jpg|gif|webp)$/.test(name)) return false;
-  try {
-    return statSync(join(ATTACHMENTS_DIR, name)).isFile();
-  } catch {
-    return false;
-  }
+  return resolveContainedAttachmentSync(ATTACHMENTS_DIR, join(ATTACHMENTS_DIR, name)) !== null;
+}
+
+function attachmentPath(name: string): string | null {
+  if (!/^[A-Za-z0-9-]+\.(png|jpg|jpeg|gif|webp|mp3|wav)$/.test(name)) return null;
+  const path = join(ATTACHMENTS_DIR, name);
+  return extname(path) === ".jpeg" ? null : path;
+}
+
+export async function attachmentExistsAsync(name: string): Promise<boolean> {
+  const path = attachmentPath(name);
+  if (!path) return false;
+  return (await resolveContainedAttachment(ATTACHMENTS_DIR, path)) !== null;
+}
+
+/** True when `name` is a bare filename pointing to a regular file directly inside ATTACHMENTS_DIR. */
+export async function hasContainedAttachment(name: string): Promise<boolean> {
+  return isContainedRegularFile(ATTACHMENTS_DIR, name);
+}
+
+/** Descriptor-verified download stream for an arbitrary attachment name inside ATTACHMENTS_DIR (used by cloud sync). */
+export async function openNamedAttachmentStream(
+  name: string,
+  maxBytes: number,
+): Promise<{ size: number; stream(): ReadStream } | null> {
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) return null;
+  const path = join(ATTACHMENTS_DIR, name);
+  const entry = await resolveContainedAttachment(ATTACHMENTS_DIR, path);
+  if (!entry || entry.size > maxBytes) return null;
+  return {
+    size: entry.size,
+    stream: () => createReadStream(path, attachmentStreamOptions(ATTACHMENTS_DIR, entry, 0, Math.max(0, entry.size - 1))),
+  };
 }
 
 /** Only a bare filename inside ATTACHMENTS_DIR resolves: the route must never become a file server for the data dir. */
 export function readAttachment(name: string): { bytes: Buffer; mime: string } | null {
-  if (!/^[A-Za-z0-9-]+\.(png|jpg|jpeg|gif|webp|mp3|wav)$/.test(name)) return null;
-  const path = join(ATTACHMENTS_DIR, name);
-  if (extname(path) === ".jpeg") return null;
-  try {
-    return { bytes: readFileSync(path), mime: mimeForExt(extname(path)) };
-  } catch {
-    return null;
-  }
+  const path = attachmentPath(name);
+  if (!path) return null;
+  const bytes = readContainedBytesSync(ATTACHMENTS_DIR, path);
+  return bytes ? { bytes, mime: mimeForExt(extname(path)) } : null;
+}
+
+/** Async variant for HTTP handlers so attachment downloads do not block the event loop. */
+export async function readAttachmentAsync(name: string): Promise<{ bytes: Buffer; mime: string } | null> {
+  const path = attachmentPath(name);
+  if (!path) return null;
+  const bytes = await readContainedBytes(ATTACHMENTS_DIR, path);
+  return bytes ? { bytes, mime: mimeForExt(extname(path)) } : null;
+}
+
+/** A stored file as a stream, for downloads: the whole file's bytes never sit in memory at once. */
+export function openAttachment(name: string): { size: number; mime: string; stream(start?: number, end?: number): ReadStream } | null {
+  const path = attachmentPath(name);
+  if (!path) return null;
+  const entry = resolveContainedAttachmentSync(ATTACHMENTS_DIR, path);
+  if (!entry) return null;
+  return {
+    size: entry.size,
+    mime: mimeForExt(extname(path)),
+    stream: (start?: number, end?: number) => createReadStream(path, attachmentStreamOptions(ATTACHMENTS_DIR, entry, start, end)),
+  };
 }
 
 function mimeForExt(ext: string): string {

@@ -2,11 +2,12 @@
 // overloaded or failing service, or any other HTTP refusal names the provider and keeps its own short reason. Each
 // sentence keeps the words classifyError (retry.ts) reads, so retries, account switching and health codes are unchanged.
 import type { ServerText } from "../../shared/server-text.ts";
-import { chatNotice, noticeFailure } from "../chat-notices.ts";
+import { TRIAL_CREDIT_NAME } from "../../shared/trial-credit.ts";
+import { noticeFailure, noticePlan } from "../chat-notices.ts";
 import { redactSecretsInText } from "../redact.ts";
 import { hostTimeZone } from "../turn-clock.ts";
 import { toolCountLimitFromError } from "../tool-count-limit.ts";
-import { MODEL_NO_ROUTE, USAGE_LIMIT } from "./retry.ts";
+import { classifyError, isTransientEntityNotFound, MODEL_NO_ROUTE, USAGE_LIMIT } from "./retry.ts";
 
 /** How long an engine may stay quiet after a model request failed on a limit before the turn is ended as a usage limit,
  * so a backup the person chose carries on (or the bot waits for the reset): longer than any retry an engine makes without a provider's retry-after
@@ -21,7 +22,7 @@ export const limitQuietMs = (): number => {
 export const usageLimitWait = (status: number | null | undefined, waitMs: number | null | undefined): boolean =>
   status === 429 && (waitMs ?? 0) > limitQuietMs();
 
-export type EngineFailureKind = "credits" | "usage_limit" | "rate_limit" | "overloaded" | "server" | "tool_schema" | "tool_count" | "model_no_route" | "refused";
+export type EngineFailureKind = "credits" | "usage_limit" | "rate_limit" | "overloaded" | "server" | "tool_schema" | "tool_count" | "image_content" | "model_no_route" | "refused";
 
 /** A provider refusing for want of credit or payment, in its own words (402 is read from the status). */
 const OUT_OF_CREDITS = /\bpayment required\b|\binsufficient (?:account )?(?:funds|balance|credits?)\b|\b(?:credit|account) balance is too low\b|\bout of credits?\b|\bno credits? (?:left|remaining)\b|\bused all (?:available |of (?:your|its) )?credits\b/i;
@@ -33,6 +34,11 @@ const OUT_OF_CREDITS = /\bpayment required\b|\binsufficient (?:account )?(?:fund
 const TOOL_SCHEMA = /moonshot flavou?red json schema|schema exceeds maximum allowed size|invalid schema for function\b|\btools\.\d+\.custom\.input_schema\b|function_declarations\[\d+\]\.parameters|\btoolSpec\.inputSchema\b/i;
 const SCHEMA_TOOL_NAME = /\b(?:function|tool) ['"`]([\w.:-]{1,128})['"`]/i;
 const SCHEMA_TOO_LARGE = /exceeds maximum allowed size|\btoo (?:large|long|big)\b/i;
+
+/** Z.ai GLM's refusal (api.z.ai and open.bigmodel.cn, chat-completions form) when a request carries a content part a
+ * text-only model cannot read: an image that reached the conversation — attached in chat or returned by a tool — is
+ * resent with every turn, so each one fails with these words. */
+const IMAGE_CONTENT = /\bmessages\.content\.type is invalid, allowed values: \[['"]text['"]\]/i;
 /** The model OpenCode 2.2.5 names in a no-route refusal ("Unsupported package for <id>: <package>", "Model unavailable:
  * <id>", "Cannot initialize <id>: …"); an id may hold a colon ("ollama-cloud/deepseek-v4.1-flash:1017"). */
 const NO_ROUTE_MODEL = /\b(?:Unsupported package for|Variant unavailable for|Cannot initialize|Model unavailable:) (\S+?)[:.]?(?=\s|$)/i;
@@ -94,7 +100,9 @@ export function engineFailureKind(text: string, status = httpStatusOf(text)): En
   if (status === 429) return "rate_limit";
   if (TOOL_SCHEMA.test(text)) return "tool_schema";
   if (toolCountLimitFromError(text) !== undefined) return "tool_count";
+  if (IMAGE_CONTENT.test(text)) return "image_content";
   if (MODEL_NO_ROUTE.test(text)) return "model_no_route";
+  if (status === 404 && isTransientEntityNotFound(text, status) && classifyError({ text, status }).transient) return "server";
   if (status !== null) return status >= 500 ? "server" : "refused";
   return null;
 }
@@ -111,7 +119,7 @@ export function engineFailureMessage(
 export function engineFailure(
   provider: string,
   text: string,
-  { kind, status, resetsAt, timeZone }: { kind?: EngineFailureKind | null; status?: number | null; resetsAt?: number; timeZone?: string } = {},
+  { kind, status, resetsAt, timeZone, allowance }: { kind?: EngineFailureKind | null; status?: number | null; resetsAt?: number; timeZone?: string; allowance?: string } = {},
 ): { message: string; text?: ServerText } | null {
   const http = status === undefined ? httpStatusOf(text) : status;
   const what = kind ?? engineFailureKind(text, http);
@@ -121,14 +129,21 @@ export function engineFailure(
   const detail = (...parts: Array<string | null>) => parts.some(Boolean) ? ` (${parts.filter(Boolean).join("; ")})` : "";
   const code = http ? `HTTP ${http}` : null;
   if (what === "usage_limit") {
-    const params = { provider, detail: detail(says) };
+    const params = { provider, detail: detail(says), ...(allowance ? { allowance } : {}) };
+    const ours = provider === TRIAL_CREDIT_NAME || !noticePlan();
     if (resetsAt) {
       let zone = timeZone ?? hostTimeZone();
       try { new Intl.DateTimeFormat("en-US", { timeZone: zone }); } catch { zone = "UTC"; }
       const resets = limitResetTime(resetsAt, timeZone);
-      return noticeFailure("chat.notice.usageLimitResets", { ...params, resetsAt, timeZone: zone, resets });
+      const key = allowance
+        ? (ours ? "chat.notice.usageLimitNoPlanAllowanceResets" : "chat.notice.usageLimitAllowanceResets")
+        : (ours ? "chat.notice.usageLimitNoPlanResets" : "chat.notice.usageLimitResets");
+      return noticeFailure(key, { ...params, resetsAt, timeZone: zone, resets });
     }
-    return { message: chatNotice("chat.notice.usageLimit", params), text: { key: "chat.notice.usageLimit", params } };
+    const key = allowance
+      ? (ours ? "chat.notice.usageLimitNoPlanAllowance" : "chat.notice.usageLimitAllowance")
+      : (ours ? "chat.notice.usageLimitNoPlan" : "chat.notice.usageLimit");
+    return noticeFailure(key, params);
   }
   switch (what) {
     case "credits": return { message: `Your ${provider} account is out of credits${detail(says)}. Add credits with ${provider}, then run it again.` };
@@ -146,6 +161,7 @@ export function engineFailure(
       return limit == null ? noticeFailure("chat.notice.toolCountUnknown", { provider })
         : noticeFailure("chat.notice.toolCount", { provider, limit: String(limit) });
     }
+    case "image_content": return noticeFailure("chat.notice.imageContent", { provider });
     case "model_no_route": {
       const model = NO_ROUTE_MODEL.exec(text)?.[1];
       return model ? noticeFailure("chat.notice.modelNoRoute", { provider, model }) : noticeFailure("chat.notice.modelNoRouteUnnamed", { provider });
@@ -167,6 +183,45 @@ export function limitResetTime(epochMs: number, timeZone = hostTimeZone()): stri
  * it as message text and ends with end_turn): the status, an Anthropic `{"type":"error",…}` or OpenAI `{"error":{…}}`
  * body, and omp's ` retry-after-ms=<n>` when the provider named a wait. */
 const ERROR_REPLY = /^([45]\d\d) (\{[\s\S]*\})(?: retry-after-ms=(\d+))?$/;
+
+/** The wait a refusal names in its own words: omp's `retry-after-ms=3600000` (milliseconds), or a plain
+ * `retry-after: 60` (seconds). */
+const RETRY_AFTER = /\bretry[-_ ]?after[-_ ]?ms\s*[=:]\s*(\d+)|\bretry[-_ ]?after\s*[=:]\s*(\d+)\b/i;
+
+/** When a refusal that names a wait resets, from the words the engine gave; undefined when it names none. */
+export function refusalResetsAt(text: string, now = Date.now()): number | undefined {
+  const match = RETRY_AFTER.exec(text);
+  const ms = Number(match?.[1]);
+  if (Number.isFinite(ms) && ms > 0) return now + ms;
+  const seconds = Number(match?.[2]);
+  return Number.isFinite(seconds) && seconds > 0 ? now + seconds * 1000 : undefined;
+}
+
+/** What a driver knows about a failure besides its words: what kind of refusal it is, how far a usage limit reaches, and
+ * when it resets. Every path that holds an engine, moves a turn to a backup or schedules a retry reads these facts, so a
+ * driver fills them once at its boundary instead of each path re-reading the message. */
+export interface FailureFacts {
+  kind: EngineFailureKind;
+  provider: string;
+  /** A usage limit's reach: the engine's whole account, or one model's own allowance. */
+  scope?: "engine" | "model";
+  /** The models a "model" limit holds, when one allowance is shared. */
+  limitModels?: string[];
+  /** Epoch ms when the limit resets, when the engine named it. */
+  resetsAt?: number;
+  model?: string;
+}
+
+/** A failure's facts from its words, for a driver whose engine reports nothing more; null when the words are no failure
+ * this app knows. A usage limit reaches the whole engine unless the driver narrows it. */
+export function failureFacts(provider: string, text: string, options: { model?: string; status?: number | null; now?: number } = {}): FailureFacts | null {
+  const kind = engineFailureKind(text, options.status ?? httpStatusOf(text));
+  if (!kind) return null;
+  const model = options.model ? { model: options.model } : {};
+  if (kind !== "usage_limit") return { kind, provider, ...model };
+  const resetsAt = refusalResetsAt(text, options.now);
+  return { kind, provider, scope: "engine", ...model, ...(resetsAt ? { resetsAt } : {}) };
+}
 
 function isErrorBody(body: string): boolean {
   try {
@@ -204,14 +259,15 @@ export function errorReplyFailure(provider: string, text: string, now = Date.now
   return { ...failure, stopReason: "quota", limit: "engine", ...(resetsAt ? { limitResetsAt: resetsAt } : {}) };
 }
 
-/** Only an out-of-credits failure or a refused tool schema or tool count in plain words; any other text stays as it is. */
+/** Only an out-of-credits failure or a refused tool schema, tool count or image content in plain words; any other text stays as it is. */
 export function plainFailureMessage(provider: string, text: string): string {
   return plainFailure(provider, text).message;
 }
 
 export function plainFailure(provider: string, text: string): { message: string; text?: ServerText } {
   const kind = engineFailureKind(text);
-  return kind === "credits" || kind === "tool_schema" || kind === "tool_count" ? engineFailure(provider, text, { kind })! : { message: text };
+  return kind === "credits" || kind === "tool_schema" || kind === "tool_count" || kind === "image_content"
+    ? engineFailure(provider, text, { kind })! : { message: text };
 }
 
 /** ACP protocol v1's StopReason values that explain why a turn ended early. */

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { soulFile, soulHash } from "./bot-folder.ts";
+import { ensureDefaultBot } from "./default-bot.ts";
 import { flushProfileHistory, readHistory, recordProfileChange } from "./profile-versions.ts";
 import { DATA_DIR } from "./config.ts";
 import {
@@ -26,6 +27,7 @@ import { SECTION_CONTEXTS_FILE, readSectionContext, writeSectionContext } from "
 import { TeamComputers } from "./team-computers.ts";
 import { allowsTool } from "../shared/tool-scope.ts";
 import { approvalModeFor } from "../shared/approval-mode.ts";
+import { addHeldSecretScrubber, HELD_SECRET_MASK } from "../shared/redact.ts";
 import { readRegistry, writeRegistry } from "./testing/registry.ts";
 
 const selection = (): ModelSelection => ({ instanceId: "claude", model: "claude-sonnet-5" });
@@ -45,6 +47,17 @@ describe("Store", () => {
     expect(new Store(selection).bot(bot.id)).not.toHaveProperty("toolScope");
   });
 
+  it("masks a stored bot-authored line for that bot only", () => {
+    const store = new Store(selection);
+    const owner = store.createBot({ name: "Owner" });
+    const other = store.createBot({ name: "Other" });
+    const remove = addHeldSecretScrubber((text, botId) => botId === owner.id ? text.replaceAll("apple", HELD_SECRET_MASK) : text);
+    try {
+      expect(store.appendMessage(owner.threadId, { role: "bot", kind: "text", text: "The word is apple." }).text).toBe(`The word is ${HELD_SECRET_MASK}.`);
+      expect(store.appendMessage(other.threadId, { role: "bot", kind: "text", text: "The word is apple." }).text).toBe("The word is apple.");
+    } finally { remove(); }
+  });
+
   it("gives an app the bot's Apps switch turned on its tools, on load and whenever the switch changes", () => {
     const store = new Store(selection);
     const bot = store.createBot({ name: "Mail reader" });
@@ -58,6 +71,31 @@ describe("Store", () => {
     loaded.patchBot(bot.id, { connectorTools: { gmail: { tools: ["GMAIL_FETCH_EMAILS"] } } });
     loaded.patchBot(bot.id, { connectorScopes: { apps: { gmail: "read", github: "write" } } });
     expect(loaded.bot(bot.id)?.connectorTools, "a list already chosen for an app stays").toEqual({ gmail: { tools: ["GMAIL_FETCH_EMAILS"] }, github: { tools: "*" } });
+  });
+
+  it("copies connector access to several bots in one save and can clear it again", () => {
+    const store = new Store(selection);
+    const first = store.createBot({ name: "First" });
+    const second = store.createBot({ name: "Second" });
+    const third = store.createBot({ name: "Untouched" });
+    const save = vi.spyOn(store as unknown as { saveBots(): void }, "saveBots");
+    const changed = store.patchBotsConnectorAccess([
+      { id: first.id, patch: { composio: true, connectorScopes: { apps: { gmail: "read" } }, connectorTools: {} } },
+      { id: second.id, patch: { composio: true, connectorScopes: { apps: { gmail: "read" } }, connectorTools: {} } },
+    ]);
+    expect(new Set(changed.map((bot) => bot.id))).toEqual(new Set([first.id, second.id]));
+    expect(save).toHaveBeenCalledOnce();
+    expect(new Store(selection).bot(first.id)).toMatchObject({
+      composio: true, connectorScopes: { apps: { gmail: "read" } }, connectorTools: { gmail: { tools: "*" } },
+    });
+    expect(new Store(selection).bot(third.id)).not.toHaveProperty("connectorScopes");
+
+    store.patchBotsConnectorAccess([
+      { id: first.id, patch: { composio: null, connectorScopes: null, connectorTools: null } },
+      { id: second.id, patch: { composio: null, connectorScopes: null, connectorTools: null } },
+    ]);
+    expect(new Store(selection).bot(first.id)).not.toHaveProperty("connectorScopes");
+    expect(new Store(selection).bot(first.id)).not.toHaveProperty("composio");
   });
 
   it("loads a bot saved with the retired HighLevel app, dropping it from its scopes and tool grants", () => {
@@ -584,6 +622,44 @@ describe("Store", () => {
     expect(reloaded.taskByThread(bot.id, picked.threadId)).toMatchObject({ modelSelection: opus, approvalMode: "full" });
   });
 
+  it("remembers an owner's thread pick for new threads in the same save, until the bot's model is picked or its engine goes", () => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+    const first = store.activeTask(bot.id)!;
+    const follower = store.createTask(bot.id)!;
+    const opus = { instanceId: "claude", model: "claude-opus-5" };
+    const save = vi.spyOn(store as unknown as { saveBots(bots: BotRecord[]): void }, "saveBots");
+    store.switchTaskModel(bot.id, first.threadId, opus, false, false, {}, true);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(bot).toMatchObject({ modelSelection: selection(), newThreadModel: opus });
+    expect(follower.modelSelection).toBeUndefined();
+    expect(new Store(selection).bot(bot.id)?.newThreadModel).toEqual(opus);
+    store.switchTaskModel(bot.id, follower.threadId, { ...opus, model: "claude-haiku-4-5" }, false, false);
+    expect(bot.newThreadModel).toEqual(opus);
+    store.switchTaskModel(bot.id, follower.threadId, selection(), false, false, {}, true);
+    expect(bot.newThreadModel).toBeUndefined();
+    store.switchTaskModel(bot.id, first.threadId, opus, false, false, {}, true);
+    store.patchBot(bot.id, { modelSelection: { ...opus, model: "claude-haiku-4-5" } });
+    expect(bot.newThreadModel).toBeUndefined();
+    store.switchTaskModel(bot.id, first.threadId, opus, false, false, {}, true);
+    store.switchTaskModel(bot.id, first.threadId, opus, true, false, {}, true);
+    expect(store.bot(bot.id)).toMatchObject({ modelSelection: opus });
+    expect(store.bot(bot.id)?.newThreadModel).toBeUndefined();
+    store.switchTaskModel(bot.id, follower.threadId, { instanceId: "spare", model: "claude-opus-5" }, false, false, {}, true);
+    store.renameInstances(new Map([["spare", "spare-2"]]));
+    expect(store.bot(bot.id)?.newThreadModel).toEqual({ instanceId: "spare-2", model: "claude-opus-5" });
+    store.retireInstances(new Set(["spare-2"]), opus, { canWorkOnCloud: false, keepCloud: () => false });
+    expect(store.bot(bot.id)?.newThreadModel).toBeUndefined();
+  });
+
+  it("drops an image route whose engine is retired", () => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+    store.patchBot(bot.id, { imageModelSelection: { instanceId: "spare", model: "claude-opus-5" } });
+    store.retireInstances(new Set(["spare"]), selection(), { canWorkOnCloud: false, keepCloud: () => false });
+    expect(store.bot(bot.id)?.imageModelSelection).toBeUndefined();
+  });
+
   it("createBot seeds a greeting without promising engine-specific tools", () => {
     const store = new Store(selection, undefined, undefined, "en");
     const bot = store.createBot();
@@ -724,6 +800,25 @@ describe("Store", () => {
     const whole = new Store(selection).messagesTail(bot.threadId, 100);
     expect(whole.messages).toHaveLength(10);
     expect(whole.hasMore).toBe(false);
+  });
+
+  it("newestMessageId answers from the cached thread, or with one indexed read when it is not cached", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    expect(store.newestMessageId(bot.threadId)).toBeUndefined();
+    store.appendMessage(bot.threadId, { role: "user", kind: "text", text: "first" });
+    const last = store.appendMessage(bot.threadId, { role: "bot", kind: "text", text: "second" });
+    expect(store.newestMessageId(bot.threadId)).toBe(last.id);
+    flushLaterSaves();
+    const read = vi.spyOn(mdb, "readThread");
+    try {
+      const fresh = new Store(selection);
+      expect(fresh.newestMessageId(bot.threadId)).toBe(last.id);
+      expect(fresh.newestMessageId("no-such-thread")).toBeUndefined();
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("caches a complete tail but never caches a zero-message page as an empty thread", () => {
@@ -1858,6 +1953,55 @@ describe("Store", () => {
     expect(reloaded.bots).toEqual([]);
   });
 
+  it("tolerates bots.json or groups.json holding valid JSON that is not a list by starting empty", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const store = new Store(selection);
+      store.createBot();
+      for (const text of ["{}", "null", "[null]"]) {
+        writeFileSync(join(DATA_DIR, "bots.json"), text);
+        expect(new Store(selection).bots, text).toEqual([]);
+        expect(readFileSync(join(DATA_DIR, "bots.json"), "utf8"), "the unreadable file is left as it is").toBe(text);
+      }
+      writeFileSync(join(DATA_DIR, "bots.json"), "[]");
+      writeFileSync(join(DATA_DIR, "groups.json"), "{}");
+      expect(new Store(selection).groups).toEqual([]);
+      expect(readFileSync(join(DATA_DIR, "groups.json"), "utf8")).toBe("{}");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("does not seed over an unreadable bots.json, nor mark the grant recovery done against it", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const store = new Store(selection);
+      store.createBot();
+      for (const text of ["[{}]", "{not json", "{}"]) {
+        writeFileSync(join(DATA_DIR, "bots.json"), text);
+        rmSync(join(DATA_DIR, "always-allow-recovered"), { force: true });
+        const reloaded = new Store(selection);
+        expect(reloaded.bots, text).toEqual([]);
+        expect(reloaded.botsUnreadable, text).toBe(true);
+        expect(reloaded.needsSeed(), text).toBe(false);
+        reloaded.seedIfEmpty();
+        expect(ensureDefaultBot(reloaded, { dataDir: DATA_DIR }), text).toBeNull();
+        expect(reloaded.bots, text).toEqual([]);
+        expect(readFileSync(join(DATA_DIR, "bots.json"), "utf8"), "the unreadable file is left as it is").toBe(text);
+        expect(existsSync(join(DATA_DIR, "always-allow-recovered")), "the recovery is not marked done").toBe(false);
+      }
+      writeFileSync(join(DATA_DIR, "bots.json"), "[]");
+      for (const text of ["[{}]", '[{"id":"g"}]', '[{"id":"g","memberIds":"a"}]']) {
+        writeFileSync(join(DATA_DIR, "groups.json"), text);
+        const groupsUnreadable = new Store(selection);
+        expect(groupsUnreadable.groups, text).toEqual([]);
+        expect(readFileSync(join(DATA_DIR, "groups.json"), "utf8"), "the unreadable file is left as it is").toBe(text);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("busy is wiped even when bots.json says otherwise", () => {
     const store = new Store(selection);
     const bot = store.createBot();
@@ -2495,6 +2639,15 @@ describe("Store task usage", () => {
     const store = new Store(selection);
     const bot = store.createBot();
     expect(store.addTaskUsage(bot.id, "nope", { input: 1, output: 1, costUsd: null })).toBeNull();
+  });
+
+  it("tracks cost-bearing turn billing and marks mixed when priced turns differ", () => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: null, billing: "local" })?.billing).toBeUndefined();
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: 0.05, billing: "metered" })?.billing).toBe("metered");
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: null, billing: "local" })?.billing).toBe("metered");
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: 0.02, billing: "local" })?.billing).toBe("mixed");
   });
 });
 

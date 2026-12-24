@@ -43,7 +43,7 @@ async function admin(t) {
   const saved = { origin: f.origin, token: accessToken, expiresAt: NOW + 86400_000, device: { id: "device-1" }, account: { id: "acct-1", email: "person@example.test" } };
   f.client = createCloudAccountClient({ origin: f.origin, fixture: true, deviceName: "Fixture computer", platform: "darwin", appVersion: "0.1.fixture", now: () => NOW,
     store: { read: async () => saved, write: async () => {} }, openBrowser: async url => { f.browsers.push(url); },
-    setTimer: (callback, delay) => { f.timer = callback; f.delay = delay; return 1; }, clearTimer: () => { f.timer = null; f.delay = null; } });
+    setTimer: (callback, delay) => { f.timer = callback; f.delay = delay; return 1; }, clearTimer: () => { f.timer = null; f.delay = null; }, random: () => 0.5 });
   t.after(async () => { f.client.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   return f;
 }
@@ -126,6 +126,10 @@ test("buying another Cloud: the plan, the name and the swatch go to the Admin, i
   f.add = () => [409, { error: "checkout_conflict", addBlocked: "cap" }];
   await f.client.addCloud({ tier: "pro", name: "Client C", source: "app_whats_new_team" });
   assert.deepEqual(f.requests.at(-1).body, { tier: "pro", interval: "month", name: "Client C", source: "app_whats_new_team" }, "where the person started, for the Admin's funnel");
+  for (const source of ["app_team_menu", "app_menu"]) {
+    await f.client.addCloud({ tier: "team", name: "Client D", source });
+    assert.deepEqual(f.requests.at(-1).body, { tier: "team", interval: "month", name: "Client D", source }, `${source} is sent as it is`);
+  }
   f.session = { ...f.session, clouds: [PRIMARY, entry({ id: "c-b", name: "Client B", status: "checkout", origin: null })] };
   f.timer(); await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(f.delay, 3_000, "still waiting for the payment");
@@ -320,4 +324,18 @@ test("starting a sign-in over a good one is refused, and goes once that one has 
   await f.client.signOut();
   await f.client.begin();
   assert.equal(f.requests.some(row => row.route === "/api/cloud/desktop/authorize"), true);
+});
+
+test("what adding a team plan's Cloud starts, as the session says it (`addTrialDays`), kept beside the Admin's word on adding; an older Admin's or a malformed one is not said", async t => {
+  const f = await admin(t);
+  f.session = { ...f.session, clouds: [PRIMARY], addTrialDays: { team: 1, business: 0 } };
+  await f.client.start();
+  assert.deepEqual(f.client.state().addCloud, { canAdd: true, trialDays: { team: 1, business: 0 } });
+  f.session = { ...f.session, canAdd: false, addBlocked: "cap", addTrialDays: { team: 0, business: 0 } };
+  assert.deepEqual((await f.client.refresh()).addCloud, { canAdd: false, blocked: "cap", trialDays: { team: 0, business: 0 } });
+  f.session = { ...f.session, canAdd: undefined, addBlocked: undefined };
+  for (const said of [undefined, null, [], 1, { team: -1 }, { team: 1.5 }, { team: "1" }, { team: 31 }, { "Team!": 1 }]) {
+    f.session = { ...f.session, addTrialDays: said };
+    assert.deepEqual((await f.client.refresh()).addCloud, { canAdd: true }, JSON.stringify(said) ?? "absent");
+  }
 });

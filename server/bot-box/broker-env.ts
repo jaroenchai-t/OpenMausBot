@@ -31,6 +31,7 @@ export const BROKERED_PROVIDERS: readonly BrokeredProvider[] = [
 export const UNBROKERED_KEY_ENV: readonly string[] = [
   "XAI_API_KEY", "MISTRAL_API_KEY", "CEREBRAS_API_KEY", "GROQ_API_KEY", "GREENFERENCE_API_KEY", "MODELGO_API_KEY", "META_API_KEY", "MINIMAX_API_KEY", "KIMI_API_KEY", "MOONSHOT_API_KEY",
   "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "FACTORY_API_KEY", "CLINE_API_KEY", "OPENCODE_API_KEY", "OPENROUTER_API_KEY",
+  "QODER_PERSONAL_ACCESS_TOKEN",
 ];
 
 export interface BrokerRewrite {
@@ -66,7 +67,8 @@ export function brokerRewrite(env: Record<string, string>, token: string, port: 
   // later one adds its header there (an endpoint may answer only one of them) and is replaced too, never left raw.
   const routed: Record<string, string> = {};
   for (const provider of BROKERED_PROVIDERS) {
-    const key = out[provider.keyEnv];
+    // Trimmed: a pasted key's trailing newline cannot go in a header (the broker would refuse it), and is no part of the key.
+    const key = out[provider.keyEnv]?.trim();
     if (!key || isToken(key)) continue;
     const shared = routed[provider.baseUrlEnv];
     if (shared) {

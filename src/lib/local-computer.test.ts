@@ -16,7 +16,8 @@ describe("local computer UI eligibility", () => {
   it("requires the selected instance to advertise approval-capable local MCP", () => {
     const bot = {
       modelSelection: { instanceId: "claude", model: "test" },
-    } satisfies Pick<Bot, "modelSelection">;
+      approvalMode: "ask" as const,
+    } satisfies Pick<Bot, "modelSelection" | "approvalMode">;
     const instances = [
       {
         instanceId: "claude",
@@ -34,6 +35,24 @@ describe("local computer UI eligibility", () => {
       instanceSupportsLocalComputer(
         [{ ...instances[0], capabilities: { computerMcp: true } }] as InstanceInfo[],
         bot,
+      ),
+    ).toBe(true);
+    expect(
+      instanceSupportsLocalComputer(
+        [{ ...instances[0], capabilities: { localComputerMcp: "full-access" } }] as InstanceInfo[],
+        bot,
+      ),
+    ).toBe(false);
+    expect(
+      instanceSupportsLocalComputer(
+        [{ ...instances[0], capabilities: { localComputerMcp: "full-access", computerMcp: true } }] as InstanceInfo[],
+        bot,
+      ),
+    ).toBe(false);
+    expect(
+      instanceSupportsLocalComputer(
+        [{ ...instances[0], capabilities: { localComputerMcp: "full-access" } }] as InstanceInfo[],
+        { ...bot, approvalMode: "full" },
       ),
     ).toBe(true);
   });
@@ -330,6 +349,12 @@ describe("what the person reads about using this computer", () => {
     for (const reason of reasons) expect(reason, reason!).not.toMatch(JARGON);
     expect(reasons[3]).toBe("Only the MausBot app on this computer can let a bot use it. Open the app here to use it.");
     expect(reasons[6]).toBe("Bots can use this computer on Omarchy once its Hyprland add-on is installed and turned on. Open Local control for the steps.");
+    const abi = localComputerDisabledReason({
+      capabilities: { host: host("linux"), localComputer: { available: false, enabled: true, reasonCode: "linux-hyprland-plugin-abi" } } as DesktopCapabilities,
+      providerSupportsLocal: true,
+    });
+    expect(abi).toBe("The installed Hyprland add-on does not match this desktop, and loading it stops the desktop. Update that add-on before turning it on. This computer cannot run without the matching add-on. Open Local control for the steps.");
+    expect(abi).not.toMatch(JARGON);
   });
 
   it("keeps the same plain words in the questions and the place lines the app shows", () => {

@@ -31,7 +31,9 @@ export interface CloudAccountState {
    * Absent from an older Admin, whose `machine` and `teams` say everything. */
   clouds?: import("./cloud-list.mjs").CloudListEntry[];
   /** With `clouds`: whether the Admin opens another Cloud's checkout now, and why not. */
-  addCloud?: { canAdd: true } | { canAdd: false; blocked: CloudAddBlock };
+  /** `trialDays`: the days of free trial adding a Cloud of each team plan starts now ({ team: 1 }; 0: none, charged from
+   * today), by the add checkout's own rule; absent while the Admin doesn't say (an older one). */
+  addCloud?: ({ canAdd: true } | { canAdd: false; blocked: CloudAddBlock }) & { trialDays?: Record<string, number> };
   /** With `clouds`, for the account a Team plan with organizations is billed to: whether ＋ may add one to it now. */
   organizations?: import("./cloud-list.mjs").CloudOrganizations;
   /** The newest OpenMausBot release the Admin knows, while it follows releases (with `clouds`); absent otherwise. */
@@ -209,13 +211,22 @@ export interface AccountsBridge {
   /** How the browser's way ended, asked once the list changes: null until it has. */
   addResult(): Promise<{ outcome: "switched" | "added" | "already" | "failed"; email?: string } | null>;
   addCancel(): Promise<void>;
-  sheetPending(): Promise<boolean>;
+  /** What the sheet was asked to open on since the rail's page last asked: false for nothing. */
+  sheetPending(): Promise<AccountsSheetRequest | false>;
   sheetClosed(): Promise<void>;
   onChanged(callback: () => void): () => void;
-  onOpenSheet(callback: () => void): () => void;
+  onOpenSheet(callback: (request: AccountsSheetRequest) => void): () => void;
 }
+/** The accounts sheet on the rail's page: the accounts, an account's sign-in (`adding`, that account's address), or a
+ * switch's outcome said there (the menu bar's Server list asks, as a tab's click does). */
+export interface AccountsSheetRequest { adding?: string; outcome?: RailOpenResult["outcome"] }
 /** Any place's own page, from the person's click: the accounts sheet opens on the rail's page, and this page learns nothing of them. */
-export interface AccountSheetBridge { offered(): Promise<boolean>; open(): Promise<void> }
+export interface AccountSheetBridge {
+  offered(): Promise<boolean>;
+  open(): Promise<void>;
+  /** Who is signed in to the account on this device; null on a page that is not the person's own. */
+  who(): Promise<{ signedIn: boolean; email: string | null } | null>;
+}
 /** On the person's own Cloud, open in this app's window: the plan, read
  * only, Manage in the browser, and Sign in again. No account, credential or address. */
 /** `signin`: this computer's sign-in ended; `tier` names the plan last verified, if any. */
@@ -245,6 +256,10 @@ export interface CloudPlanBridge {
   signIn?(): Promise<void>;
   /** The trial's popup due now was shown: main shows it no more today. Absent on an older app. */
   noticeSeen?(): Promise<void>;
+  /** The plans on sale with what each includes, from the Admin's public catalog (none when it can't be read); null where no
+   * prompt to upgrade is shown (an organization's desktop, another Cloud's page). Absent on an older app, whose main lets
+   * none of the prompts' upgrades through. */
+  plans?(): Promise<import("./cloud-home.mjs").CloudOfferPlan[] | null>;
   /** The usage meter's Upgrade: the preview, then the change (only from the person's click). Absent on an older app. */
   upgradePreview?(plan: string, source: string): Promise<CloudUpgradePreviewResult>;
   upgrade?(plan: string, source: string): Promise<CloudUpgradeResult>;
@@ -267,6 +282,7 @@ export declare const CHECKOUT_SOURCES: readonly string[];
 export declare const UPGRADE_SOURCES: readonly string[];
 export declare const CLOUD_CANCEL_ANSWERS: readonly CloudCancelAnswer[];
 /** The survey as main sends it (trimmed; words without a reason as `other`), or null when it says nothing or isn't one. */
+export declare const INSTALLATION_REMOVED: "installation_removed";
 export declare function cancelSurvey(input: unknown): { answer: CloudCancelAnswer; expected?: string; improve?: string } | null;
 export declare function checkoutDestination(value: unknown, options?: { fixture?: boolean; staging?: boolean }): string | null;
 export declare function cloudOrigin(value?: string, fixture?: boolean): string;
@@ -294,6 +310,12 @@ export interface CloudAccountClient {
   refresh(): Promise<CloudAccountState>;
   /** While the Admin's session read keeps failing, when this client tries it again by itself (epoch ms); 0 otherwise. */
   failingUntil?(): number;
+  /** The window came to the front, the computer woke, or the person pressed Try again: the session is read now (that read) when
+   * the last read began a minute ago or more, a failure's wait or not, and at once while a checkout is watched; otherwise null,
+   * and the next read comes a minute after the last at the latest. */
+  freshen(): Promise<CloudAccountState> | null;
+  /** When the last session read began (epoch ms); 0 before the first. */
+  lastAttemptAt?(): number;
   signOut(): Promise<CloudAccountState>;
   openDashboard(): Promise<CloudAccountState>;
   offer(): Promise<import("./cloud-home.mjs").CloudOffer | null>;
@@ -331,7 +353,7 @@ export interface CloudAccountClient {
   setWaking(on: boolean): void;
   /** My Cloud's one-time code, or (`cloudId`) another Cloud of the person's own that the verified session lists, its
    * grant for that Cloud's own address only. Rejects with `gone: true` once that Cloud is no longer theirs. */
-  pairHome(cloudId?: string | null): Promise<import("./cloud-home.mjs").CloudHomeGrant>;
+  pairHome(cloudId?: string | null, installation?: string | null, options?: { renewal?: boolean }): Promise<import("./cloud-home.mjs").CloudHomeGrant>;
   /** `origin` is a Cloud the person owns (My Cloud or another of theirs), by the verified session only. */
   isOwnCloud(origin: string | null | undefined): boolean;
   /** Buys another Cloud (POST /api/cloud/desktop/clouds): its checkout opens in the browser. */
@@ -351,7 +373,7 @@ export interface CloudAccountClient {
   addDone(): void;
   /** A one-time code for a team's Cloud, signed by the Admin with this person's membership (POST
    * /api/cloud/desktop/teams/<id>/pairing). Rejects with `gone: true` once they are no longer in the team. */
-  pairTeam(teamId: string): Promise<import("./cloud-home.mjs").CloudHomeGrant>;
+  pairTeam(teamId: string, installation?: string | null, options?: { renewal?: boolean }): Promise<import("./cloud-home.mjs").CloudHomeGrant>;
   /** A Cloud that ended and that the Admin still holds, started for its owner's export only. */
   exportHome(options?: { installation?: string }): Promise<{ starting: true } | { notHeld: true } | { deleted: true } | { grant: import("./cloud-home.mjs").CloudHomeGrant }>;
   /** Tells the Admin that this computer's move to My Cloud is done (POST /api/cloud/desktop/moved); false when it can't take it yet. */
@@ -404,6 +426,10 @@ export declare function createCloudAccountClient(options: {
   t?: (key: string, params?: Record<string, string | number>) => string;
   /** How long Clear waits for a read of the saved sign-in already under way (READ_WAIT_MS). */
   readWaitMs?: number;
+  /** Spreads each wait between session reads (Math.random). */
+  random?: () => number;
+  /** Someone is looking (main's window in front or visible) or a move is under way: the session is read every minute instead of every five, and a failed read retried within the minute. Default true. */
+  attended?: () => boolean;
 }): CloudAccountClient;
 export declare function cloudPlanSnapshot(state: CloudAccountState | null | undefined, extra?: { notice?: import("./cloud-home.mjs").CloudTrialState | null }): CloudPlanSnapshot;
 /** My Cloud's line under its name in the server menus, or null for none. */

@@ -14,6 +14,8 @@ export interface RailPlace {
   named?: true;
   /** It opens once this bot, in the workspace that runs now, finishes what it is doing (empty: the bot isn't named). */
   settling?: string;
+  /** Its server installs a restored backup as it starts. */
+  restoring?: true;
   /** With several accounts signed in here: which group it is in (a divider stands between groups). None with one account. */
   group?: string;
   /** With several accounts signed in here: the address of the account it belongs to. Only the rail's own page gets this. */
@@ -35,6 +37,8 @@ export interface RailPlace {
   offline?: true;
   /** When the Admin last heard from it (ms). */
   lastSeenAt?: number;
+  /** A server saved by hand that can't be used now, as this computer's own checks found it: why, as a code. */
+  reach?: import("./place-reach.mjs").PlaceReach;
   /** Signed in, but only reachable on its own network: nothing to open from here. */
   ownNetwork?: true;
   /** Signed in and reachable, but not connected to this app yet: a click shows how to connect it. */
@@ -55,6 +59,9 @@ export interface RailPlace {
   /** A server of the person's own, theirs alone by its own word, that this computer's bots may move to: its menu offers
    * Make … my home. */
   makeHome?: true;
+  /** This computer (or the workspace of its own that runs now) and My Cloud: its menu offers Show bots together, checked
+   * while it is on (places-together.mjs). Absent where it is not offered. */
+  together?: boolean;
 }
 /** ＋'s choices here: buying a Cloud, pasting a server's pairing link, typing its address on this computer's Settings, and
  * a new organization on the Team plan this account pays for (absent from an older app's main). */
@@ -66,6 +73,8 @@ export interface RailState {
   places: RailPlace[];
   add: RailAddChoices;
   beside?: true;
+  /** With `beside`: the rail stands as tabs in the page's top bar, not at its left edge. */
+  tabs?: true;
   /** The place a click on this rail is opening, until its page has loaded; `waking` while My Cloud is being woken for it. */
   switching?: { id: string; waking?: true };
 }
@@ -80,6 +89,7 @@ export type AddCloudView =
     supported: boolean;
     canAdd: boolean;
     blocked?: import("./cloud-account.mjs").CloudAddBlock;
+    /** What may be bought, a team plan's trial as adding one starts it (see `trialUnknown`). */
     offer: import("./cloud-home.mjs").CloudOffer | null;
     /** How many Clouds of their own they have: the next one is suggested as "Cloud {count + 1}". */
     count: number;
@@ -92,8 +102,7 @@ export type AddCloudView =
       status: "checkout" | "setting_up" | "ready" | "problem"; progress?: number; link?: true; done?: true;
     };
   };
-export declare const RAIL_MIN_PLACES: number;
 export declare const PROFILE_PLACE: "profile:";
 /** main's own circles: each as the page sees it, plus the Cloud main acts on for it (never sent to a page). */
-export declare function railPlaces(input: { saved: { environments: any[]; activeId: string }; home?: string | null; mine?: string | null; state?: unknown; offers?: (entry: any) => boolean; waiting?: (id: string) => boolean; accounts?: any[]; profiles?: Array<{ id: string; name?: string | null; color?: string | null; swatch?: string | null; active?: boolean; settling?: string }>; computerSettling?: string | null }): Array<RailPlace & { cloudId?: string }>;
+export declare function railPlaces(input: { saved: { environments: any[]; activeId: string }; home?: string | null; mine?: string | null; state?: unknown; offers?: (entry: any) => boolean; waiting?: (id: string) => boolean; accounts?: any[]; profiles?: Array<{ id: string; name?: string | null; color?: string | null; swatch?: string | null; active?: boolean; settling?: string }>; computerSettling?: string | null; restoring?: string | null }): Array<RailPlace & { cloudId?: string }>;
 export declare function addCloudView(state: unknown, offer: import("./cloud-home.mjs").CloudOffer | null): AddCloudView;

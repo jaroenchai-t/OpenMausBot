@@ -5,6 +5,7 @@ import type { LocaleKey } from "@/locales";
 import type { DefaultBotFields } from "../../shared/default-bot";
 import { hiddenFromSidebar, someoneElsesDefaultBot } from "./default-bot";
 import { botShowsUnread } from "./bot-unread";
+import { reorderNamesStable } from "../../shared/bot-order";
 
 export const PINNED_SECTION_ID = "builtin:pinned";
 export const UNREAD_SECTION_ID = "builtin:unread";
@@ -133,14 +134,23 @@ export function partitionSidebarBots<T extends SidebarBot>(
   return { unsectionedChief, pinnedBots, sectionChiefs, sectionedBots, unsectionedBots };
 }
 
+/** Simple's tiles: the main Chief is pinned until they unpin it, and so is `primary`, the bot on the main tile (the
+ * person's default bot when there is no Chief). */
+export const tilePinned = (bot: Pick<SidebarBot, "id" | "pinned" | "chiefOfStaff" | "section">, primary?: string | null): boolean =>
+  bot.id === primary || (bot.chiefOfStaff && !bot.section ? bot.pinned !== false : Boolean(bot.pinned));
+
 export function withPrimaryTile<T extends SidebarBot>(parts: ReturnType<typeof partitionSidebarBots<T>>, defaultBotId: string | undefined) {
-  const primary = parts.unsectionedChief
+  const chief = parts.unsectionedChief;
+  const unpinned = chief && !tilePinned(chief) ? chief : null;
+  const primary = (unpinned ? null : chief)
     ?? parts.pinnedBots.find((bot) => bot.chiefOfStaff && !bot.section)
-    ?? [...parts.pinnedBots, ...parts.unsectionedBots].find((bot) => bot.id === defaultBotId)
+    ?? (unpinned ? undefined : [...parts.pinnedBots, ...parts.unsectionedBots].find((bot) => bot.id === defaultBotId && bot.pinned !== false))
     ?? null;
-  if (!primary) return { ...parts, primary };
-  const others = (bots: T[]) => bots.filter((bot) => bot.id !== primary.id);
-  return { ...parts, primary, unsectionedChief: null, pinnedBots: others(parts.pinnedBots), unsectionedBots: others(parts.unsectionedBots) };
+  const others = (bots: T[]) => bots.filter((bot) => bot.id !== primary?.id && bot.id !== unpinned?.id);
+  return {
+    ...parts, primary, unsectionedChief: null, pinnedBots: others(parts.pinnedBots),
+    unsectionedBots: [...(unpinned ? [unpinned] : []), ...others(parts.unsectionedBots)],
+  };
 }
 
 /** Bots that are working or waiting on the person move to the top of their own list (pinned, main, each department),
@@ -341,6 +351,17 @@ export function mergeSectionOrder(
     included.add(id);
   }
   return result;
+}
+
+/** The departments in the workspace's order, the same on every device: the places they hold in `ids` are filled in
+ * `departments` order. Built-in sections, and a department the workspace does not list, keep their places. */
+export function withDepartmentOrder(ids: SidebarSectionId[], departments: readonly string[]): SidebarSectionId[] {
+  return reorderNamesStable(ids, departments.map(userSectionId));
+}
+
+/** The departments in `ids`, by name, in that order. */
+export function departmentsIn(ids: readonly SidebarSectionId[]): string[] {
+  return ids.flatMap((id) => userSectionName(id) ?? []);
 }
 
 export function sameSectionOrder(a: SidebarSectionId[], b: SidebarSectionId[]): boolean {

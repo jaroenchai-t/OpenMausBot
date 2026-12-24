@@ -509,7 +509,7 @@ export async function loadData(ctx: DataContext, input: LoadInput): Promise<Load
     }
     const attach = plan.attach!;
     // Attached read-only and always detached: the connection string never persists.
-    const alias = `omb_src_${Date.now().toString(36)}`;
+    const alias = `omb_src_${randomUUID().replaceAll("-", "")}`;
     await ctx.database.run(`ATTACH ${quoteLiteral(attach.connection)} AS ${quoteIdent(alias)} (TYPE ${attach.type}, READ_ONLY)`, runOptions(ctx, { extensions: [attach.type] }));
     try {
       let chosen: Array<{ schema: string; table: string }>;
@@ -614,6 +614,9 @@ export async function runSql(ctx: DataContext, input: SqlInput): Promise<SqlOutp
     return { table: null, columns: result.columns, rowCount: result.rowCount, rows: bounded.rows, truncated: bounded.truncated || result.truncated, elapsedMs: Date.now() - started };
   }
   const name = input.name ? tableNameFrom(input.name) : ctx.sheet.nextResultName();
+  if (input.name && ctx.sheet.cards().some((card) => card.result === name || (!card.result && card.status === "running" && card.id === name))) {
+    throw fail("invalid_input", `Result name "${name}" belongs to a saved card.`, { hint: "Choose another result name, or update the card with data_show and its id." });
+  }
   const materialised = await ctx.database.materialise(input.sql, name, runOptions(ctx));
   const page = await ctx.database.run(`SELECT * FROM ${materialised.table} LIMIT ${limit + 1}`, runOptions(ctx, { maxRows: limit + 1 }));
   const bounded = boundRows(page.rows, limit, DATA_LIMITS.sqlBytesMax);
@@ -717,9 +720,18 @@ export async function showCard(context: DataContext, input: ShowInput, onCardRea
     let patch: Partial<DataCard>;
     if (kind === "table") {
       const limit = Math.min(Math.max(1, Math.trunc(input.limit ?? DATA_LIMITS.showTableRowsMax)), DATA_LIMITS.showTableRowsMax);
-      const materialised = await ctx.database.materialise(`SELECT * FROM ${from} LIMIT ${limit}`, resultName, runOptions(ctx));
-      const truncated = materialised.rowCount >= limit;
-      if (truncated) warnings.push(`The card keeps the first ${limit.toLocaleString("en-US")} rows.`);
+      let materialised = await ctx.database.materialise(`SELECT * FROM ${from} LIMIT ${limit + 1}`, resultName, runOptions(ctx));
+      const truncated = materialised.rowCount > limit;
+      if (truncated) {
+        // DuckDB's rowid preserves the selected prefix; aliases keep a source column named rowid from shadowing it.
+        const aliases = materialised.columns.map((_, index) => `omb_col_${index}`);
+        const columns = materialised.columns.map((column, index) => `${aliases[index]} AS ${quoteIdent(column.name)}`);
+        materialised = await ctx.database.materialise(
+          `SELECT ${columns.join(", ")} FROM ${materialised.table} AS omb_limited(${aliases.join(", ")}) ORDER BY omb_limited.rowid LIMIT ${limit}`,
+          resultName, runOptions(ctx),
+        );
+        warnings.push(`The card keeps the first ${limit.toLocaleString("en-US")} rows.`);
+      }
       patch = { result: resultName, columns: materialised.columns, rowCount: materialised.rowCount, truncated, chart: undefined, vegaLite: undefined, reduction: undefined };
     } else if (input.chart) {
       const probe = await ctx.database.run(`SELECT * FROM ${from} LIMIT 0`, runOptions(ctx, { maxRows: 0 }));

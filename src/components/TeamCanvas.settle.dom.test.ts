@@ -116,6 +116,20 @@ for (const computers of [false, true]) {
   });
 }
 
+it("keeps a fitted map in view when the window narrows", async () => {
+  fixture.computers = [];
+  fixture.set({ ...initialState, bots: team(false), sections: ["Sales", "Ops"] });
+  root.render(createElement(TeamMapPage));
+  await watch(200, []);
+  const canvas = container.querySelector<HTMLElement>("[data-team-canvas]")!;
+  const scale = () => Number(look()?.match(/scale\(([^)]+)\)/)?.[1]);
+  const wide = scale();
+  canvas.getBoundingClientRect = () => new DOMRect(0, 0, 375, 720);
+  for (const callback of resizeCallbacks) callback();
+  await watch(10, []);
+  expect(scale()).toBeLessThan(wide);
+});
+
 it("a bot working in the background remounts no card and moves nothing on the canvas", async () => {
   fixture.computers = [{ id: "chief", kind: "bot", name: "chief", botIds: ["chief"], state: "idle" }];
   fixture.set({ ...initialState, bots: team(true), sections: ["Sales", "Ops"] });
@@ -159,6 +173,6 @@ it("draws a line between bots that hand work to each other, labelled with what t
   const lines = [...world.querySelectorAll<SVGPathElement>("[data-handoff-line]")];
   expect(lines.map((line) => line.dataset.state)).toEqual(["running", "connected"]);
   expect(lines.every((line) => /^M [\d.]+ [\d.]+ C /.test(line.getAttribute("d") ?? ""))).toBe(true);
-  expect([...world.querySelectorAll("[data-handoff-label]")].map((label) => label.textContent)).toEqual(["Running"]);
+  expect([...world.querySelectorAll("[data-handoff-label]")].map((label) => label.textContent)).toEqual(["Sales → Ops · Working"]);
   expect(world.querySelectorAll("[data-handoff-arrow]")).toHaveLength(1);
 });

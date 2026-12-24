@@ -35,6 +35,24 @@ const addresses = (value: unknown): string[] | undefined => {
   const out = list.map((item) => String(item).trim()).filter(Boolean);
   return out.length ? out : undefined;
 };
+/** One bare address as Gmail's send-as list holds it: no display name, list, angle brackets or line break, `user@domain.tld`. */
+const BARE_ADDRESS = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,63}$/;
+const MAX_ADDRESS = 254;
+
+/** A call an app tool will not send, with the reason the bot is told. */
+export class AppToolRefused extends Error {}
+
+/** The send-as address a bot named, trimmed; undefined when it named none. Anything other than one bare address is refused,
+ * so a header can never be smuggled into the sender. */
+function sender(value: unknown): string | undefined {
+  if (value === undefined || value === null || (typeof value === "string" && !value.trim())) return undefined;
+  const named = typeof value === "string" && !/[\r\n]/.test(value) ? value.trim() : "";
+  if (named.length > MAX_ADDRESS || !BARE_ADDRESS.test(named)) {
+    throw new AppToolRefused("gmail.send_email was not sent: `from` must be one bare email address set up as a send-as address in this Gmail, such as team@example.com, with no name, angle brackets, commas or line breaks. Leave `from` out to send from the account's own address.");
+  }
+  return named;
+}
+
 const when = (value: unknown): string | undefined => {
   const raw = text(value);
   if (!raw) return undefined;
@@ -76,19 +94,20 @@ export const APP_TOOLS: readonly AppTool[] = [
   {
     name: "gmail.create_draft",
     slug: "GMAIL_CREATE_EMAIL_DRAFT",
-    description: "Create a new Gmail draft without sending. For a reply, read the original thread and provide its thread_id and matching subject. Each call creates a separate draft: first check gmail.list_drafts; revise an existing draft with gmail.update_draft and its draft ID. Never use send_email or a reply/send action to save a draft.",
+    description: "Create a new Gmail draft without sending. For a reply, read the original thread, pass its thread_id and leave the subject out: a subject on a reply starts a new thread and the draft leaves the conversation. Each call creates a separate draft: first check gmail.list_drafts; revise an existing draft with gmail.update_draft and its draft ID. Never use send_email or a reply/send action to save a draft.",
     properties: {
       to: { type: "string", description: "The recipient's address; several separated by commas." },
-      subject: { type: "string" },
+      subject: { type: "string", description: "The subject of a new draft. Leave out for a reply: with thread_id, a subject starts a new thread instead." },
       body: { type: "string", description: "The text of the email." },
       thread_id: { type: "string", description: "For a reply: the conversation's thread id." },
     },
-    required: ["to", "subject", "body"],
+    required: ["to", "body"],
     args: (input) => {
       const [first, ...rest] = addresses(input.to ?? input.recipient_email) ?? [];
+      const subject = text(input.subject);
       return {
-        user_id: "me", recipient_email: first ?? "", body: String(input.body ?? ""), subject: String(input.subject ?? ""),
-        ...(rest.length ? { extra_recipients: rest } : {}), ...(text(input.thread_id) ? { thread_id: text(input.thread_id) } : {}),
+        user_id: "me", recipient_email: first ?? "", body: String(input.body ?? ""),
+        ...(subject ? { subject } : {}), ...(rest.length ? { extra_recipients: rest } : {}), ...(text(input.thread_id) ? { thread_id: text(input.thread_id) } : {}),
       };
     },
   },
@@ -115,7 +134,7 @@ export const APP_TOOLS: readonly AppTool[] = [
   {
     name: "gmail.update_draft",
     slug: "GMAIL_UPDATE_DRAFT",
-    description: "Replace an existing Gmail draft in place without sending. Use its draft_id from creation or gmail.list_drafts, not a message ID. Read it first and provide the complete revised content, preserving recipients, subject and thread_id. Never create a replacement if this fails. Verify the result before claiming success.",
+    description: "Replace an existing Gmail draft in place without sending. Use its draft_id from creation or gmail.list_drafts, not a message ID. Read it first and provide the complete revised content, preserving recipients and thread_id, and the subject only when the draft has one. Never create a replacement if this fails. Verify the result before claiming success.",
     properties: {
       draft_id: { type: "string" }, to: { type: "string" }, subject: { type: "string" }, body: { type: "string" },
       thread_id: { type: "string" }, cc: { type: "string" }, bcc: { type: "string" }, is_html: { type: "boolean" },
@@ -139,13 +158,15 @@ export const APP_TOOLS: readonly AppTool[] = [
       subject: { type: "string" },
       body: { type: "string", description: "The text of the email." },
       cc: { type: "string", description: "Addresses to copy, separated by commas." },
+      from: { type: "string", maxLength: MAX_ADDRESS, description: "One bare send-as address set up in the person's Gmail to send from, such as team@example.com (no name or angle brackets). Default the account's own address." },
     },
     required: ["to", "subject", "body"],
     args: (input) => {
       const [first, ...rest] = addresses(input.to ?? input.recipient_email) ?? [];
       const cc = addresses(input.cc);
+      const from = sender(input.from ?? input.from_email);
       return {
-        user_id: "me", recipient_email: first ?? "", subject: String(input.subject ?? ""), body: String(input.body ?? ""),
+        user_id: "me", ...(from ? { from_email: from } : {}), recipient_email: first ?? "", subject: String(input.subject ?? ""), body: String(input.body ?? ""),
         ...(rest.length ? { extra_recipients: rest } : {}), ...(cc ? { cc } : {}),
       };
     },
@@ -217,7 +238,8 @@ export function appToolEntries(names: readonly string[], style: "dotted" | "plai
   }));
 }
 
-/** The Composio call an app tool's call stands for, by either spelling of its name, or null for any other tool. */
+/** The Composio call an app tool's call stands for, by either spelling of its name, or null for any other tool. Throws
+ * AppToolRefused for arguments the tool will not send. */
 export function appToolCall(name: string, input: unknown): { slug: string; frame(id: unknown): Record<string, unknown> } | null {
   const tool = BY_NAME.get(name.trim().toLowerCase());
   if (!tool) return null;

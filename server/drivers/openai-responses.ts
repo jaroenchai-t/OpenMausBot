@@ -5,6 +5,7 @@ import type { Completion, OpenAIChatMessage } from "./openai-chat.ts";
 import type { ChatContentPart } from "./chat-images.ts";
 import type { ChatToolDefinition } from "./chat-mcp-tools.ts";
 import { ChatProtocolError, ChatToolCalls, object } from "./openai-chat-protocol.ts";
+import { SseFrames, sseFrameData } from "./sse-frames.ts";
 
 export type ResponseItem = Record<string, unknown>;
 
@@ -169,6 +170,7 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
   let usage: Completion["usage"] = null;
   const streamed = new Set<unknown>();
   const done = new Map<number, ResponseItem>();
+  const finishedItems = new Set<string>();
   const calls = new ChatToolCalls();
   let callCount = 0;
 
@@ -188,6 +190,7 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
   };
   const finishItem = (item: ResponseItem, position: number) => {
     done.set(position, item);
+    if (typeof item.id === "string") finishedItems.add(item.id);
     if (item.type === "function_call") {
       calls.add([{ index: callCount++, id: item.call_id, type: "function", function: { name: item.name, arguments: item.arguments } }], true);
     } else if (item.type === "message" && !streamed.has(item.id)) {
@@ -197,8 +200,14 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
     }
   };
   const finish = (response: Record<string, unknown> | undefined) => {
-    if (!done.size && Array.isArray(response?.output)) {
-      for (const [position, item] of response.output.entries()) if (object(item)) finishItem(item as ResponseItem, position);
+    if (Array.isArray(response?.output)) {
+      // Items the stream never finished (a cut message) join from the final output; one without an id only when nothing
+      // finished, so a call already finished under another position can never run twice.
+      const none = !done.size;
+      for (const [position, item] of response.output.entries()) {
+        const known = object(item) ? (item as ResponseItem).id : undefined;
+        if (object(item) && !done.has(position) && (typeof known === "string" ? !finishedItems.has(known) : none)) finishItem(item as ResponseItem, position);
+      }
     }
     const used = object(response?.usage);
     const cachedInput = object(used?.input_tokens_details)?.cached_tokens;
@@ -249,24 +258,30 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
 
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  const frames = new SseFrames(MAX_FRAME_CHARS);
+  const consumeFrame = (frame: string): boolean => {
+    const data = sseFrameData(frame);
+    if (data === undefined) return false;
+    let event: Record<string, unknown> | undefined;
+    try { event = object(JSON.parse(data)); }
+    catch { throw new ChatProtocolError("provider stream contained a malformed event"); }
+    return event ? consume(event) : false;
+  };
   let ended = false;
   try {
     while (!ended) {
       const { done: closed, value } = await reader.read();
-      if (closed) throw new ChatProtocolError("Stream ended before completion");
+      if (closed) {
+        ended = frames.push(decoder.decode()).some((frame) => consumeFrame(frame));
+        // Keep accepting a complete final event when the provider omits only the blank separator.
+        if (!ended && frames.tail.endsWith("\n")) ended = frames.end().some((frame) => consumeFrame(frame));
+        if (ended) break;
+        throw new ChatProtocolError("Stream ended before completion");
+      }
       handlers.onBytes();
-      buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > MAX_FRAME_CHARS) throw new ChatProtocolError("provider stream frame exceeded the size limit");
-      let newline: number;
-      while (!ended && (newline = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        if (!line.startsWith("data:")) continue;
-        let event: Record<string, unknown> | undefined;
-        try { event = object(JSON.parse(line.slice(5).trim())); }
-        catch { throw new ChatProtocolError("provider stream contained a malformed event"); }
-        if (event) ended = consume(event);
+      for (const frame of frames.push(decoder.decode(value, { stream: true }))) {
+        ended = consumeFrame(frame);
+        if (ended) break;
       }
     }
   } finally {

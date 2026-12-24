@@ -178,6 +178,11 @@ describe("Devin ACP driver", () => {
     expect(BUILT_IN_DRIVERS.some((driver) => driver.driverKind === "devinAgent")).toBe(true);
     expect(instanceConfigs({}).devin?.driver).toBe("devinAgent");
     expect(instanceConfigs({ instances: { claude: { driver: "claudeAgent" } } }).devin?.driver).toBe("devinAgent");
+    expect(DevinAgentDriver.install?.command).toMatchObject({
+      darwin: expect.stringContaining("cli.devin.ai/install.sh"),
+      linux: expect.stringContaining("cli.devin.ai/install.sh"),
+      win32: expect.stringContaining("static.devin.ai/cli/setup.ps1"),
+    });
     expect(DevinAgentDriver.metadata.displayName).toBe("Devin");
     expect(DevinAgentDriver.models).toEqual({ default: "agent-default", options: [{ id: "agent-default", label: "Devin default" }] });
   });
@@ -186,6 +191,28 @@ describe("Devin ACP driver", () => {
     const catalog = await resolveDevinModels({ ...process.env, FAKE_ACP_MODELS: MODELS }, { cli: FAKE_CLI });
     expect(catalog.default).toBe("agent-default");
     expect(catalog.options.map((option) => option.id)).toEqual(["agent-default", ...MODELS.split(",")]);
+  });
+
+  it("authenticates with the API key before model discovery's session/new", async () => {
+    const dump = join(scratch, "discovery-auth.json");
+    const rpc = join(scratch, "discovery-auth-rpc.json");
+    const catalog = await resolveDevinModels({
+      ...process.env, FAKE_ACP_MODELS: MODELS, FAKE_ACP_MODE: "auth-required-api-key", FAKE_ACP_AUTH_METHOD: "devin-browser",
+      FAKE_ACP_EXPECTED_API_KEY: "engine-fixture-key", WINDSURF_API_KEY: "engine-fixture-key", FAKE_ACP_DUMP: dump, FAKE_ACP_RPC_DUMP: rpc,
+    }, { cli: FAKE_CLI });
+    expect(catalog.options.map((option) => option.id)).toEqual(["agent-default", ...MODELS.split(",")]);
+    expect(JSON.parse(readFileSync(`${dump}.authenticate.json`, "utf8"))).toEqual({ methodId: "devin-browser", _meta: { api_key: "engine-fixture-key" } });
+    const methods = JSON.parse(readFileSync(rpc, "utf8")) as string[];
+    expect(methods.indexOf("authenticate")).toBeLessThan(methods.indexOf("session/new"));
+  });
+
+  it("fails discovery without calling authenticate when the CLI requires a key and none is available", async () => {
+    const dump = join(scratch, "discovery-no-key.json");
+    await expect(resolveDevinModels({
+      ...process.env, WINDSURF_API_KEY: "", FAKE_ACP_MODELS: MODELS, FAKE_ACP_MODE: "auth-required-api-key", FAKE_ACP_AUTH_METHOD: "devin-browser",
+      FAKE_ACP_EXPECTED_API_KEY: "engine-fixture-key", FAKE_ACP_DUMP: dump,
+    }, { cli: FAKE_CLI })).rejects.toThrow(/ACP model discovery/);
+    expect(existsSync(`${dump}.authenticate.json`)).toBe(false);
   });
 
   it("lists a catalog of more than 128 models (a Devin Pro account has 145) without switching to each one", async () => {
@@ -221,6 +248,20 @@ describe("Devin ACP driver", () => {
     expect(prompts().at(-1)).toMatchObject({ model: "claude-sonnet-5-5" });
   });
 
+  it("authenticates the turn session before prompting and keeps the key out of argv and events", async () => {
+    const { instance, recorder } = await create({
+      FAKE_ACP_MODE: "auth-required-api-key", FAKE_ACP_AUTH_METHOD: "devin-browser", FAKE_ACP_EXPECTED_API_KEY: "engine-fixture-key",
+    });
+    const { turnId } = await instance.adapter.sendTurn({ threadId: "devin-auth", text: "hello", model: "claude-sonnet-5-5", approvalMode: "ask" });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    expect(JSON.parse(readFileSync(join(scratch, "launch.json.authenticate.json"), "utf8"))).toEqual({
+      methodId: "devin-browser", _meta: { api_key: "engine-fixture-key" },
+    });
+    const launch = JSON.parse(readFileSync(join(scratch, "launch.json"), "utf8"));
+    expect(JSON.stringify(launch.argv)).not.toContain("engine-fixture-key");
+    expect(JSON.stringify(recorder.events)).not.toContain("engine-fixture-key");
+  });
+
   it("leaves Devin on its own default model, and bypasses permissions only under Full access", async () => {
     const { instance, recorder } = await create();
     const { turnId } = await instance.adapter.sendTurn({ threadId: "devin-full", text: "hello", model: "agent-default", approvalMode: "full" });
@@ -236,5 +277,26 @@ describe("Devin ACP driver", () => {
     const { turnId } = await instance.adapter.sendTurn({ threadId: "devin-unconfirmed", text: "hello", model: "agent-default", approvalMode: "full" });
     await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
     expect(existsSync(join(scratch, "launch.json.prompts.jsonl"))).toBe(false);
+  });
+
+  it("replaces the session when the agents server's bearer changes between turns", async () => {
+    const launches = join(scratch, "launches.txt");
+    const { instance, recorder } = await create({ FAKE_ACP_LAUNCH_COUNT_FILE: launches });
+    const turn = (text: string, token: string) => ({
+      threadId: "devin-agents", text, model: "agent-default", approvalMode: "ask" as const,
+      integrations: { agents: { command: "node", args: ["agents-proxy"], env: { OMB_COMMS_TOKEN: token } } },
+    });
+    const mounted = () => (JSON.parse(readFileSync(join(scratch, "launch.json.mcp.json"), "utf8")) as Array<{ name: string; env: Array<{ name: string; value: string }> }>)
+      .find((server) => server.name === "agents");
+
+    const first = await instance.adapter.sendTurn(turn("hello", "generation-1-token"));
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === first.turnId);
+    expect(mounted()?.env).toContainEqual({ name: "OMB_COMMS_TOKEN", value: "generation-1-token" });
+    const before = Number(readFileSync(launches, "utf8"));
+
+    const second = await instance.adapter.sendTurn(turn("follow up", "generation-2-token"));
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === second.turnId);
+    expect(Number(readFileSync(launches, "utf8"))).toBe(before + 1);
+    expect(mounted()?.env).toContainEqual({ name: "OMB_COMMS_TOKEN", value: "generation-2-token" });
   });
 });

@@ -1,12 +1,13 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Notification } from "../../shared/notification.ts";
 import type { PersonWait } from "../../shared/person-wait.ts";
 import type { OptionCardData } from "../../shared/wire.ts";
 import type { RequestAuth } from "../request-auth.ts";
+import { restingRoutineAsk } from "./person-waits.ts";
 import { createPlaceInbox, PLACE_INBOX_FILE, PLACE_MESSAGES_HOURLY, placeInboxViewer, type InboxViewer, type OpenCardRow, type PlaceInboxDeps } from "./place-inbox.ts";
 
 const OWNER = { kind: "owner-session" } as unknown as RequestAuth;
@@ -40,13 +41,18 @@ function setup(over: Partial<PlaceInboxDeps> = {}, dataDir = mkdtempSync(join(tm
     botByThread: (threadId: string) => (threadId.startsWith("eli") || threadId === "guest-chat" ? bots.eli : threadId.startsWith("mira") ? bots.mira : undefined),
     taskByThread: (_botId: string, threadId: string) => (titles[threadId] ? { threadId, title: titles[threadId], ...(closed.has(threadId) ? { closedBy: { botId: "eli", name: "Eli", at: 1 } } : {}) } : undefined),
     groupByThread: (threadId: string) => rooms[threadId],
+    groupTaskByThread: (groupId: string, threadId: string) => rooms[threadId]?.id === groupId ? { threadId, ...(closed.has(threadId) ? { closedBy: { kind: "bot", id: "eli", name: "Eli" } } : {}) } : undefined,
     appendMessage: (threadId: string, line: Omit<Said, "id" | "at">) => {
       const posted = { ...line, id: `m${++serial}`, at: clock };
       said.set(threadId, [...(said.get(threadId) ?? []), posted]);
       return posted;
     },
+    patchMessage: (threadId: string, id: string, patch: Partial<Said>) => {
+      said.set(threadId, (said.get(threadId) ?? []).map((one) => (one.id === id ? { ...one, ...patch } : one)));
+    },
     patchTask: () => undefined, patchGroup: () => undefined,
     messagesFor: (threadId: string) => said.get(threadId) ?? [],
+    newestMessageId: (threadId: string) => said.get(threadId)?.at(-1)?.id,
     activePath: (threadId: string) => said.get(threadId) ?? [],
     onChange: (listener: (change: { type: string; threadId: string }) => void) => { listeners.push(listener); return () => undefined; },
   };
@@ -80,8 +86,19 @@ describe("finished work reaches the inbox once", () => {
     f.tick(1);
     f.inbox.route(summary, { summary: true });
     expect(infoRows(f).map((row) => row.text)).toEqual(["All three pages are live.", "Weekly report."]);
-    expect(f.inbox.count(OWNER)).toBe(2);
+    expect(f.inbox.count(OWNER), "finished work sits in Activity, which the inbox's number never counts").toBe(0);
     expect(f.sent).toEqual([]);
+  });
+
+  it("counts a failure, which is for the person, until it is read", () => {
+    const f = setup();
+    f.handed.set("eli-pricing", "mira");
+    f.inbox.route(failure("eli-pricing"));
+    const [row] = infoRows(f);
+    expect(row).toMatchObject({ tab: "info", unread: true });
+    expect(f.inbox.count(OWNER)).toBe(1);
+    expect(f.inbox.markRead(OWNER, row!.id)).toBe(true);
+    expect(f.inbox.count(OWNER)).toBe(0);
   });
 
   it("keeps one row per job: the next summary replaces the last one the person has not read", () => {
@@ -140,6 +157,17 @@ describe("finished work reaches the inbox once", () => {
     const posted = f.store.appendMessage("eli-main", { role: "bot", text: "All three pages are live." });
     f.inbox.route(summary, { summary: true });
     expect(f.inbox.view(OWNER).rows[0]!.origin?.messageId).toBe(posted.id);
+  });
+
+  it("finds that message without loading the whole conversation", () => {
+    const f = setup();
+    f.store.appendMessage("eli-main", { role: "bot", text: "Earlier." });
+    const posted = f.store.appendMessage("eli-main", { role: "bot", text: "All three pages are live." });
+    f.inbox.route(summary, { summary: true });
+    const whole = vi.spyOn(f.store, "messagesFor");
+    expect(f.inbox.view(OWNER).rows[0]!.origin?.messageId).toBe(posted.id);
+    expect(f.inbox.count(OWNER), "finished work waits on nobody").toBe(0);
+    expect(whole).not.toHaveBeenCalled();
   });
 });
 
@@ -245,6 +273,21 @@ describe("the inbox of a place that is no team's", () => {
     f.ask("eli-main", "auto", { autoApplied: true });
     f.ask("eli-main", "answered", { answered: "allow" });
     expect(f.inbox.view(OWNER).rows).toEqual([]);
+  });
+
+  it("lets Done settle a routine's question asked in words, and nothing that asks on a card", () => {
+    const waits: Array<PersonWait & { threadId: string }> = [];
+    const f = setup({ waiting: () => waits });
+    const signIn = { url: "https://shop.test", site: "shop.test", place: "browser" };
+    f.said.set("eli-main", [
+      { id: "rq", at: 10, role: "bot", kind: "text", text: "No new meetings.\n\nAnything to add?", automation: { routineId: "r1", runId: "run1", needsYou: true, question: "Anything to add?" } } as never,
+      { id: "si", at: 11, role: "bot", kind: "signin", signIn } as never,
+    ]);
+    waits.push({ ...restingRoutineAsk(f.said.get("eli-main") as never, 0)!, threadId: "eli-main" }, { kind: "sign-in", messageId: "si", at: 11, label: "shop.test", threadId: "eli-main" });
+    expect(f.inbox.view(OWNER).rows.find((row) => row.id === "rq")?.text, "the row shows what the routine asked").toBe("Anything to add?");
+    expect(f.inbox.markDone(OWNER, "si"), "a sign-in is settled by signing in").toBe("an ask");
+    expect(f.inbox.markDone(OWNER, "rq")).toBe("done");
+    expect((f.said.get("eli-main")![0] as { automation?: unknown }).automation, "the report no longer asks, and keeps what it asked").toEqual({ routineId: "r1", runId: "run1", question: "Anything to add?" });
   });
 
   it("lists a password, a sign-in and an app to connect the person's conversation rests on, each with the chat's own card", () => {
@@ -362,7 +405,7 @@ describe("the inbox of a place that is no team's", () => {
     expect(f.inbox.message("nobody", "eli-main", "hi").status).toBe(403);
   });
 
-  it("counts news until it is read, and a routine's report notifies only through the notification it came with", () => {
+  it("lists a routine's report unread in Activity without counting it, and it notifies only through the notification it came with", () => {
     const f = setup();
     const note: Notification = { kind: "done", botId: "eli", botName: "Eli", threadId: "eli-main", title: "Daily digest", body: "3 new leads" };
     expect(f.inbox.route(note, { routine: true })).toBe(note);
@@ -370,9 +413,9 @@ describe("the inbox of a place that is no team's", () => {
     const [row] = f.inbox.view(OWNER).rows;
     expect(row).toMatchObject({ kind: "result", text: "3 new leads", tab: "info", unread: true });
     expect(row!.replies).toBeUndefined();
-    expect(f.inbox.count(OWNER)).toBe(1);
+    expect(f.inbox.count(OWNER), "a report is finished work: Activity, never counted").toBe(0);
     expect(f.inbox.markRead(OWNER, row!.id)).toBe(true);
-    expect(f.inbox.count(OWNER)).toBe(0);
+    expect(f.inbox.view(OWNER).rows[0]!.unread).toBe(false);
     expect(f.inbox.markDone(OWNER, row!.id)).toBe("done");
     expect(f.inbox.view(OWNER).rows[0]!.tab).toBe("done");
   });
