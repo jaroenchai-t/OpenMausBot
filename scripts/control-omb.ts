@@ -194,6 +194,7 @@ export function verificationServerEnvironment(parentEnv: NodeJS.ProcessEnv, data
   for (const key of ["OMB_UNATTENDED_TURN_MAX_MS", "OMB_UNATTENDED_TURN_MAX_REQUESTS", "OMB_UNATTENDED_TURN_MAX_DENIALS", "OMB_LOOP_GUARD_UNATTENDED_STOP_AT"]) if (parentEnv[key]) childEnv[key] = parentEnv[key];
   if (parentEnv.OMB_GOAL_WAIT_MAX_MS) childEnv.OMB_GOAL_WAIT_MAX_MS = parentEnv.OMB_GOAL_WAIT_MAX_MS;
   // Hindsight at a stand-in on this machine (server/hindsight/hindsight.ts accepts only https or loopback http).
+  if (parentEnv.OMB_HINDSIGHT_LOCAL_URL) childEnv.OMB_HINDSIGHT_LOCAL_URL = parentEnv.OMB_HINDSIGHT_LOCAL_URL;
   if (parentEnv.OMB_HINDSIGHT_API_URL) childEnv.OMB_HINDSIGHT_API_URL = parentEnv.OMB_HINDSIGHT_API_URL;
   // Warm summaries' minutes as seconds (server/warm-summary.ts), and the switch that turns them off.
   for (const key of ["OMB_WARM_SUMMARY_TIME_SCALE", "OMB_WARM_SUMMARY"]) if (parentEnv[key]) childEnv[key] = parentEnv[key];
@@ -201,6 +202,8 @@ export function verificationServerEnvironment(parentEnv: NodeJS.ProcessEnv, data
   for (const key of ["OMB_USAGE_CAP_DAILY_USD", "OMB_USAGE_CAP_MONTHLY_USD", "OMB_USAGE_CAP_DAILY_TOKENS", "OMB_USAGE_CAP_MONTHLY_TOKENS", "OMB_USAGE_CAP_STOPS"]) if (parentEnv[key]) childEnv[key] = parentEnv[key];
   // The bots' sandbox required where it cannot start (server/bot-box/box.ts): a test sees a bot's turn refused, not run.
   if (parentEnv.OMB_BOT_BOX === "required") childEnv.OMB_BOT_BOX = "required";
+  // The extension whose browser link the server takes: a test stands in for it.
+  if (parentEnv.OMB_EXTENSION_IDS) childEnv.OMB_EXTENSION_IDS = parentEnv.OMB_EXTENSION_IDS;
   // Claude Code's tool search (server/drivers/claude-tool-search.ts): a test turns it off to see a bridged Claude turn.
   if (parentEnv.ENABLE_TOOL_SEARCH) childEnv.ENABLE_TOOL_SEARCH = parentEnv.ENABLE_TOOL_SEARCH;
   // A loopback fake only: the key never reaches a real provider.
@@ -301,6 +304,7 @@ export function verificationServerArgs(childEnv: NodeJS.ProcessEnv): string[] {
   const hook = (file: string) => ["--import", pathToFileURL(join(ROOT, "server", "testing", file)).href];
   return [
     "--experimental-strip-types",
+    ...hook("exit-with-parent.mjs"),
     ...(childEnv.OMB_TEST_FAIL_AUDIO_APPEND_ONCE === "1" ? hook("fail-audio-append-once.mjs") : []),
     ...(childEnv.OMB_TEST_DESKTOP_OWNER_TOKEN || childEnv.OMB_TEST_DESKTOP_CUA_CONNECTION ? hook("desktop-parent.mjs") : []),
     ...(childEnv.OMB_TEST_APPROVAL_CLOCK === "1" ? hook("approval-clock-hooks.mjs") : []),
