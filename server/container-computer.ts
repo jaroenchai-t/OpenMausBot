@@ -799,7 +799,7 @@ export function containerRunArgs(
 async function ensureVmWorkspace(platform: NodeJS.Platform, target: LocalVmTarget, runtime: Runtime): Promise<void> {
   await mkdir(target.workspaceDir, { recursive: true, mode: 0o700 });
   if (platform === "win32") return;
-  await chmod(target.workspaceDir, 0o700);
+  await chmod(target.workspaceDir, 0o700).catch((e: NodeJS.ErrnoException) => { if (e?.code !== "EPERM") throw e; }); // rootless Docker: guest-owned
   const host = currentHostUser(platform);
   if (host?.uid !== 0 || !desktopRootIsHostRoot(runtime, platform, host)) return;
   // -h: a link the bot left in its workspace must never hand a host file to uid 1000.
