@@ -53,7 +53,7 @@ export function ActBotChannelSettings() {
   const [open, setOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [bot, setBot] = useState("");
-  const [maxLevel, setMaxLevel] = useState<"1" | "2" | "3">("2");
+  const [maxLevel, setMaxLevel] = useState<"1" | "2" | "3">("3");
   const [vmId, setVmId] = useState("");
   const [code, setCode] = useState("");
   const [reenroll, setReenroll] = useState(false);
@@ -65,7 +65,7 @@ export function ActBotChannelSettings() {
     setView(next);
     setUrl(next.settings?.url ?? "");
     setBot(next.settings?.bot ?? next.bots[0]?.id ?? "");
-    setMaxLevel(String(next.settings?.maxLevel ?? 2) as "1" | "2" | "3");
+    setMaxLevel(String(next.settings?.maxLevel ?? 3) as "1" | "2" | "3");
     setVmId(next.settings?.vmId ?? "");
   };
 

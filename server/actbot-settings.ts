@@ -49,7 +49,8 @@ export function actBotOrigin(raw: string, allowHttp = false): string {
   return url.origin;
 }
 
-const level = (raw: string | undefined): ActBotLevel => (raw === "3" ? 3 : raw === "1" ? 1 : 2);
+/** Unset means 3: ActBot's Teams page decides each sender's level, and this cap only lowers it when the owner says so. */
+const level = (raw: string | undefined): ActBotLevel => (raw === "2" ? 2 : raw === "1" ? 1 : 3);
 
 export function actBotSettingsFromEnv(env: NodeJS.ProcessEnv): ActBotSettings | null {
   if (!env.OMB_ACTBOT_URL || !env.OMB_ACTBOT_BOT) return null;

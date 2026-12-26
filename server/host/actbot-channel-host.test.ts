@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ActBotClient, ActBotEnvelope, ActBotLevel } from "../actbot-channel.ts";
+import { ACTBOT_BOOTSTRAP_FILE, ActBotRefused, type ActBotClient, type ActBotEnvelope, type ActBotLevel } from "../actbot-channel.ts";
 import type { DirectSendInput } from "../direct-send.ts";
 import type { Message } from "../store.ts";
 import { ACTBOT_RUN_FAILED, ACTBOT_RUN_STOPPED, actBotCardDigest, createActBotChannelHost, type ActBotChannelDeps, type ActBotRelayInput } from "./actbot-channel-host.ts";
@@ -342,5 +342,60 @@ describe("actbot channel host", () => {
     await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
     expect(ctx.send).toHaveBeenCalledTimes(2);
     expect(ctx.client.ack).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a refused credential", () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+  /** Runs the loop against a Core that refuses the token `refusals` times, then stops it on the next poll. */
+  async function run(refusals: number, bootstrapCode?: string) {
+    const dir = mkdtempSync(join(tmpdir(), "actbot-loop-"));
+    dirs.push(dir);
+    if (bootstrapCode) writeFileSync(join(dir, ACTBOT_BOOTSTRAP_FILE), bootstrapCode);
+    const sleeps: number[] = [], lines: string[] = [];
+    let enrolled = true, left = refusals;
+    let done!: () => void;
+    const finished = new Promise<void>((resolve) => { done = resolve; });
+    let host!: ReturnType<typeof createActBotChannelHost>;
+    const client = {
+      enrolled: () => enrolled,
+      enroll: vi.fn(async () => { enrolled = true; }),
+      reset: vi.fn(() => { enrolled = false; }),
+      ensureHpkeKey: async () => {},
+      heartbeat: async () => {},
+      inbox: vi.fn(async () => {
+        if (left-- > 0) throw new ActBotRefused("token refused: credential revoked or agent disabled", 401);
+        host.stop(); done();
+        return [];
+      }),
+    } as unknown as ActBotClient & { enroll: Fn; reset: Fn; inbox: Fn };
+    host = createActBotChannelHost({
+      client, dataDir: dir, botRef: "Mali", maxLevel: 3, appVersion: "test",
+      store: { bots: [], onChange: () => () => {} } as unknown as ActBotChannelDeps["store"],
+      send: vi.fn(), relay: vi.fn(), vault: { has: () => false, save: () => {} }, decide: vi.fn(),
+      busy: () => false, handedOn: () => false, queued: () => false,
+      log: (line: string) => lines.push(line), sleep: async (ms: number) => { sleeps.push(ms); },
+    } as unknown as ActBotChannelDeps);
+    host.start();
+    await finished;
+    return { client, sleeps, lines };
+  }
+
+  it("keeps its key and tries again, more slowly each time", async () => {
+    const { client, sleeps, lines } = await run(4);
+    expect(client.reset).not.toHaveBeenCalled();
+    expect(client.enroll).not.toHaveBeenCalled();
+    expect(sleeps).toEqual([30_000, 60_000, 300_000, 300_000]);
+    expect(lines.filter((line) => line.includes("refused this credential"))).toHaveLength(1);
+    expect(lines.at(-1)).toBe("ActBot accepts this credential again");
+  });
+
+  it("replaces the key only when the owner has entered a new bootstrap code", async () => {
+    const { client, sleeps } = await run(1, "new-code");
+    expect(client.reset).toHaveBeenCalledTimes(1);
+    expect(client.enroll).toHaveBeenCalledWith("new-code", undefined);
+    expect(sleeps).toEqual([]);
   });
 });

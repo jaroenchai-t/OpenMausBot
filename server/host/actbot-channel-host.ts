@@ -30,7 +30,7 @@ import type { UsageTrigger } from "../usage-ledger.ts";
 export const ACTBOT_THREADS_FILE = "actbot-channel-threads.json";
 export const ACTBOT_RUNS_FILE = "actbot-channel-runs.json";
 export const ACTBOT_CARDS_FILE = "actbot-channel-cards.json";
-const HEARTBEAT_MS = 30_000, SETTLE_MS = 8_000, BACKOFF_MS = [2_000, 5_000, 15_000, 60_000], KEEP_RUN_MS = 6 * 3_600_000, REPLY_MAX = 20_000;
+const HEARTBEAT_MS = 30_000, SETTLE_MS = 8_000, BACKOFF_MS = [2_000, 5_000, 15_000, 60_000], REFUSED_MS = [30_000, 60_000, 5 * 60_000], KEEP_RUN_MS = 6 * 3_600_000, REPLY_MAX = 20_000;
 
 const runSchema = z.object({
   deliveryId: z.uuid(), conversationId: z.uuid(), botId: z.string(), threadId: z.string(), sendId: z.string(), at: z.number(),
@@ -417,15 +417,23 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     }
   }
 
-  let lastBeat = 0;
+  let lastBeat = 0, beatFailing = false;
   async function heartbeat(): Promise<void> {
     if (now() - lastBeat < HEARTBEAT_MS) return;
     lastBeat = now();
-    await client.heartbeat(runs.size ? "Busy" : "Idle", deps.appVersion).catch(() => { lastBeat = 0; });
+    await client.heartbeat(runs.size ? "Busy" : "Idle", deps.appVersion).then(
+      () => { if (beatFailing) log("heartbeat is reaching ActBot again"); beatFailing = false; },
+      (error: unknown) => {
+        lastBeat = 0;
+        // Said once per outage: ActBot shows this bot offline while the heartbeat fails, so the owner must be able to see why.
+        if (!beatFailing) log(`heartbeat is not reaching ActBot (${error instanceof ActBotRefused ? `HTTP ${error.status}` : "network"}); retrying`);
+        beatFailing = true;
+      },
+    );
   }
 
   async function loop(): Promise<void> {
-    let failures = 0;
+    let failures = 0, refusals = 0;
     while (!stopped) {
       try {
         if (!(await ensureEnrolled())) { await sleep(60_000); continue; }
@@ -438,14 +446,23 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
         }
         await heartbeat();
         const items = await client.inbox(Math.floor(HEARTBEAT_MS / 1000));
-        failures = 0;
+        if (refusals) log("ActBot accepts this credential again");
+        failures = 0; refusals = 0;
         if (stopped) return; // stopped while waiting: the lease lapses and Core delivers these again
         for (const item of items) await handle(item);
       } catch (error) {
         if (error instanceof ActBotRefused && error.status === 401 && /revoked|disabled/.test(error.message)) {
-          client.reset();
-          hpkeReady = false;
-          log("ActBot refused this credential; waiting for a new bootstrap code");
+          // One refusal is not proof the key is dead (a clock jump, a Core restart or a proxy answers the same way), and
+          // deleting it took an always-on bot offline for days. The key is kept and tried again, slowly. It is replaced
+          // only when the owner has put a new bootstrap code here, which is their explicit word that the old one is gone.
+          if (readBootstrapCode(deps.dataDir)) {
+            client.reset();
+            hpkeReady = false; refusals = 0;
+            log("ActBot refused this credential; enrolling again with the new bootstrap code");
+            continue;
+          }
+          if (refusals === 0) log("ActBot refused this credential; keeping it and trying again (enter a new bootstrap code to replace it)");
+          await sleep(REFUSED_MS[Math.min(refusals++, REFUSED_MS.length - 1)]!);
           continue;
         }
         if (error instanceof ActBotRefused && error.status === 403) { log(error.message); await sleep(5 * 60_000); continue; }
