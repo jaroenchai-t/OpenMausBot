@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { botThreadLimitText, defaultBotThreads, maxConcurrentBotThreads, maxConcurrentChildThreads } from "./bot-thread-limits.ts";
-import type { JsonValue } from "./schema.ts";
+import type { JsonObject, JsonValue } from "./schema.ts";
 import { imageSlots } from "./image-generation.ts";
 
 import { cacheUntilConfigChanges,
@@ -62,6 +62,11 @@ describe("configuration boundaries", () => {
     expect(parseStoredConfig({ features: { promotions: false } }).features).toEqual({ promotions: false });
     expect(parseConfigPatch({ features: { promotions: true } }).features).toEqual({ promotions: true });
     expect(() => parseConfigPatch({ features: { promotions: "off" } })).toThrow();
+  });
+  it("keeps a team's choice of layout", () => {
+    expect(parseStoredConfig({ features: { teamLayout: false } }).features).toEqual({ teamLayout: false });
+    expect(parseConfigPatch({ features: { teamLayout: true } }).features).toEqual({ teamLayout: true });
+    expect(() => parseConfigPatch({ features: { teamLayout: "simple" } })).toThrow();
   });
   it("loads and takes a retired features.teamBoard without keeping it: the Team Board has no switch", () => {
     expect(parseStoredConfig({ features: { teamBoard: true, threadTabs: true } }).features).toEqual({ threadTabs: true });
@@ -867,6 +872,19 @@ describe("a config.json saved with a byte order mark", () => {
     }
   });
 
+  it("removes a post-turn hook when a patch sends null", () => {
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({ postTurnHook: { url: "https://hooks.example.test/usage" } }, null, 2));
+    try {
+      expect(parseConfigPatch({ postTurnHook: null })).toEqual({ postTurnHook: null });
+      saveConfig(parseConfigPatch({ postTurnHook: null }));
+      expect(JSON.parse(readFileSync(path, "utf8"))).not.toHaveProperty("postTurnHook");
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
+
   it("keeps the browser's allow-list when the owner flips its local-sites switch", () => {
     const path = join(DATA_DIR, "config.json");
     mkdirSync(DATA_DIR, { recursive: true });
@@ -993,6 +1011,17 @@ describe("saving the newer sections", () => {
     }
   });
 
+  it("reads the sell prices' currency in any case, and never takes an unreadable one for US dollars", () => {
+    const prices = { default: { inputPerMillion: 540, outputPerMillion: 1_620 } };
+    const stored = (billing: JsonObject) => parseStoredConfig({ billing: { ...billing, prices } }).billing;
+    expect(stored({})).toEqual({ prices });
+    for (const [written, currency] of [["inr", "INR"], [" Usd ", "USD"], ["", "XXX"], [null, "XXX"], ["rupees", "XXX"], [91, "XXX"]] as const) {
+      expect(stored({ currency: written }), JSON.stringify(written)).toEqual({ currency, prices });
+    }
+    expect(parseConfigPatch({ billing: { currency: "inr", prices } })).toEqual({ billing: { currency: "INR", prices } });
+    for (const currency of ["", null, "rupees"]) expect(() => parseConfigPatch({ billing: { currency, prices } }), JSON.stringify(currency)).toThrow("billing.currency");
+  });
+
   it("persists the swarm parallelism so a reload reads it back", () => {
     const path = join(DATA_DIR, "config.json");
     mkdirSync(DATA_DIR, { recursive: true });
@@ -1018,6 +1047,7 @@ describe("saving the newer sections", () => {
       signIn: { admins: ["admin@example.com"] },
       defaultModelSelection: { instanceId: "codex", model: "fixture-model" },
       automaticRecovery: { enabled: false },
+      postTurnHook: { url: "https://hooks.example.test/usage" },
       cacheKeepWarm: { enabled: true, windowMinutes: 30 },
       newBotDefaults: { profile: { name: "Fixture Bot" } },
       newBots: { effort: "high" },
@@ -1059,6 +1089,7 @@ describe("saving the newer sections", () => {
       privacy: { usageData: false },
       teammateSkills: "review",
       maxTurnToolCalls: 42,
+      attachmentsMaxBytes: 1073741824,
       vpsIdle: { timeoutMinutes: 30 },
       localVm: { maxInstances: 2 },
       features: { showToolCalls: true },

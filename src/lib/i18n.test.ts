@@ -60,7 +60,7 @@ describe("t", () => {
     expect(t("team.create")).toBe("Create department");
     expect(t("team.moveTo", { name: "Research" })).toBe("Move bots to Research");
     expect(t("team.moveMany", { count: 2 })).toBe("Move 2 bots");
-    expect(t("team.deleteTitle", { name: "Research" })).toBe("Delete Research department?");
+    expect(t("team.deleteAria", { name: "Research" })).toBe("Delete Research department");
     expect(t("team.instructionsTitle", { name: "Research" })).toBe("Research shared instructions");
   });
 
@@ -263,7 +263,7 @@ describe("page language", () => {
 
   it("names every picker language with a valid BCP-47 tag", () => {
     expect(localeChoices.map(({ code }) => documentLanguage(code))).toEqual([
-      "en", "de", "es", "fr", "hi", "id", "ja", "pt-BR", "zh", "zh-TW", "uk", "vi", "tr", "pl", "ru", "it", "ko", "th", "fa", "nl",
+      "en", "de", "es", "fr", "hi", "id", "ja", "pt-BR", "zh", "zh-TW", "uk", "vi", "tr", "pl", "ru", "it", "ko", "th", "fa", "nl", "ar",
     ]);
     for (const { code } of localeChoices) {
       expect(Intl.getCanonicalLocales(documentLanguage(code))).toEqual([documentLanguage(code)]);

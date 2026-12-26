@@ -7,7 +7,7 @@ import { isRuntimeEvent, readRecentLines } from "./thread-events.ts";
 
 import type { ActivityOutcome, ActivityRow } from "../shared/activity.ts";
 
-export type { ActivityOutcome, ActivityRow };
+export type { ActivityRow };
 
 /** Composio toolkit slugs whose display name is not just a capitalised word. */
 const TOOLKIT_NAMES: Record<string, string> = {
@@ -374,6 +374,14 @@ export function readBotActivity(input: {
   const runs = threadIds.flatMap((threadId) => readToolRuns(eventsDir, threadId));
   const decisions = foldDecisions(readDecisions(dataDir, DECISION_SCAN).filter((row) => row.botId === botId));
 
+  const runsByThreadAndTool = new Map<string, ActivityRow[]>();
+  for (const run of runs) {
+    const key = JSON.stringify([run.threadId, run.tool]);
+    const group = runsByThreadAndTool.get(key);
+    if (group) group.push(run);
+    else runsByThreadAndTool.set(key, [run]);
+  }
+
   const matched = new Set<ActivityRow>();
   const rows: ActivityRow[] = [...runs];
   for (const decision of decisions) {
@@ -383,8 +391,8 @@ export function readBotActivity(input: {
     }
     const askedAt = Date.parse(decision.at);
     let best: ActivityRow | null = null;
-    for (const run of runs) {
-      if (matched.has(run) || run.threadId !== decision.threadId || run.tool !== decision.tool) continue;
+    for (const run of runsByThreadAndTool.get(JSON.stringify([decision.threadId, decision.tool])) ?? []) {
+      if (matched.has(run)) continue;
       const delta = Date.parse(run.at) - askedAt;
       if (delta < -MATCH_BEFORE_MS || delta > MATCH_AFTER_MS) continue;
       if (!best || Math.abs(delta) < Math.abs(Date.parse(best.at) - askedAt)) best = run;

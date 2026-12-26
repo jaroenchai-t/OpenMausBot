@@ -10,6 +10,7 @@ vi.mock("react", async (original) => ({
 }));
 vi.mock("@/lib/thread-preferences", () => ({ useShowThreads: () => fixture.showThreads }));
 
+import { showDirectNotification } from "@/lib/notify";
 import { useDesktopNotificationOpens, useExternalChatLinks } from "./use-external-chat-links";
 
 const scout: Bot = {
@@ -138,6 +139,18 @@ describe("useDesktopNotificationOpens", () => {
     return fixture.effects.map((effect) => effect());
   };
 
+  it("dispatches the card's denial for the original task even when another task is selected", () => {
+    const onDeny = vi.fn();
+    vi.stubGlobal("window", { ogb: { desktopNotifications: { onOpen: vi.fn(), onDeny } } });
+    const dispatch = vi.fn();
+    opens(ready, dispatch);
+    onDeny.mock.calls[0][0]({ threadId: "scout-work", requestId: "req", messageId: "card" });
+    expect(dispatch.mock.calls).toEqual([[{
+      type: "decideRequest", threadId: "scout-work", requestId: "req", notificationMessageId: "card",
+      behavior: "deny", message: "Denied by the user.",
+    }]]);
+  });
+
   it("holds a click until a page just loaded for it has its bots, then opens that thread once", () => {
     let deliver: ((target: unknown) => void) | undefined;
     const unsubscribe = vi.fn();
@@ -155,6 +168,19 @@ describe("useDesktopNotificationOpens", () => {
       { type: "revealThread", threadId: "scout-work" },
     ]);
     expect(fixture.link).toBeNull();
+  });
+
+  it("opens the colleague's chat when the click was on their message", () => {
+    let deliver: ((target: unknown) => void) | undefined;
+    const show = vi.fn(async (_note: { botId: string; threadId: string }) => true);
+    vi.stubGlobal("window", { ogb: { desktopNotifications: { show, onOpen: (cb: (target: unknown) => void) => { deliver = cb; return () => {}; } } } });
+    vi.stubGlobal("Notification", class { static permission = "granted"; });
+    showDirectNotification({ email: "cara@acme.test", name: "Cara" }, "Hi", false, vi.fn());
+    const dispatch = vi.fn();
+    opens(ready, dispatch);
+    deliver!(show.mock.calls[0][0]);
+    opens(ready, dispatch);
+    expect(dispatch.mock.calls).toEqual([[{ type: "showDirect", peer: "cara@acme.test" }]]);
   });
 
   it("subscribes to nothing on a browser or an older app", () => {

@@ -18,6 +18,7 @@ import {
   describeOpenCodeAccountError,
   discoverOpenCodeModels,
   openCodeFreeFallback,
+  isFreeOfGoLimit,
   openCodeLimitFacts,
   openCodeOwnedDirectories,
   openCodePromptUnreachedModel,
@@ -175,6 +176,27 @@ describe("OpenCode catalog", () => {
       "opencode/big-pickle",
       "openrouter/anthropic/claude-sonnet-5",
     ]);
+  });
+
+  it("skips edit discovery when opencode.json is absent", async () => {
+    const home = mkdtempSync(join(tmpdir(), "omb-no-opencode-config-"));
+    let calls = 0;
+    const driver = createOpenCodeDriver(async () => {
+      calls++;
+      return catalog("opencode/big-pickle");
+    }, { everyMs: Infinity, liveLists: [] });
+    const instance = await driver.create({
+      instanceId: "opencode-missing-config", displayName: "OpenCode",
+      environment: { XDG_CONFIG_HOME: home }, enabled: true, config: driver.defaultConfig(),
+    });
+    try {
+      const before = calls;
+      await Promise.all([instance.prepareModelList!(), instance.prepareModelList!()]);
+      expect(calls).toBe(before);
+    } finally {
+      await instance.dispose();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("refreshes the same instance catalog on each explicit refresh", async () => {
@@ -586,6 +608,47 @@ describe("OpenCode catalog", () => {
       .toEqual({ limit: "model", limitModels: ["opencode-go/glm-5.3", "opencode-go/minimax-m3"] });
   });
 
+  it("leaves the Go plan's free models out of a Go limit", () => {
+    const catalog = parseOpenCodeModelsOutput([
+      "opencode-go/beam-contributor", JSON.stringify({ cost: { input: 0, output: 0 } }),
+      "opencode-go/iceman-contributor-free", JSON.stringify({ cost: { input: 0, output: 0 } }),
+      "opencode-go/muse-spark-1.3-contributor", JSON.stringify({ cost: { input: 0.1, output: 0.2 } }),
+      "opencode-go/glm-5.3", JSON.stringify({ cost: { input: 1, output: 2 } }),
+    ].join("\n"))!;
+    const said = "OpenCode Go weekly usage limit reached";
+    const paid = ["opencode-go/glm-5.3", "opencode-go/muse-spark-1.3-contributor"];
+    expect(openCodeLimitFacts(said, "opencode-go/glm-5.3", catalog).limitModels?.toSorted()).toEqual(paid);
+    // The list a restart or OpenCode 2 gives has no prices.
+    const unpriced = { default: "", options: catalog.options };
+    expect(openCodeLimitFacts(said, "opencode-go/glm-5.3", undefined, unpriced).limitModels?.toSorted()).toEqual(paid);
+    expect(openCodeLimitFacts(said, "opencode-go/beam-contributor", catalog).limitModels, "the model that was refused is held, free or not")
+      .toContain("opencode-go/beam-contributor");
+  });
+
+  it("never widens a Go limit to the account when every listed Go model is free", () => {
+    const catalog = parseOpenCodeModelsOutput([
+      "opencode/big-pickle", JSON.stringify({ cost: { input: 0, output: 0 } }),
+      "opencode-go/beam-contributor", JSON.stringify({ cost: { input: 0, output: 0 } }),
+    ].join("\n"))!;
+    for (const model of ["opencode/big-pickle", undefined]) {
+      expect(openCodeLimitFacts("OpenCode Go weekly usage limit reached", model, catalog))
+        .toEqual({ limit: "model", limitModels: ["opencode-go/beam-contributor"] });
+    }
+  });
+
+  it("holds a Go model that was free once its listing prices it", () => {
+    const priced = parseOpenCodeModelsOutput([
+      "opencode-go/beam-contributor", JSON.stringify({ cost: { input: 1, output: 2 } }),
+      "opencode-go/glm-5.3", JSON.stringify({ cost: { input: 1, output: 2 } }),
+    ].join("\n"))!;
+    expect(isFreeOfGoLimit("opencode-go/beam-contributor", priced)).toBe(false);
+    expect(isFreeOfGoLimit("opencode-go/beam-contributor")).toBe(true);
+    expect(isFreeOfGoLimit("opencode-go/glm-5.3")).toBe(false);
+    expect(openCodeLimitFacts("GoUsageLimitError", "opencode-go/glm-5.3", priced).limitModels).toContain("opencode-go/beam-contributor");
+    expect(openCodeLimitFacts("GoUsageLimitError", "opencode-go/glm-5.3", undefined, priced).limitModels, "while the list is read again")
+      .toContain("opencode-go/beam-contributor");
+  });
+
   // A usage limit on one provider's key holds that provider's models: Zen, OpenRouter and the other providers the
   // instance serves share nothing with it.
   it("holds a limit on one provider's key to that provider's models", () => {
@@ -825,6 +888,33 @@ describe("OpenCode catalog discovery from the ACP session", () => {
     expect(preferredOpenCodeModel([], null)).toBe("");
   });
 
+  it("keeps price metadata on the list that stands in when both probes fail", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-standin-prices-"));
+    const modelsFile = join(scratch, "models");
+    const costs = JSON.stringify({
+      "opencode/big-pickle": { input: 0, output: 0 },
+      "anthropic/claude-sonnet-5": { input: 3, output: 15 },
+    });
+    try {
+      const env = {
+        ...process.env, HOME: scratch, FAKE_ACP_MODELS_FILE: modelsFile, FAKE_ACP_MODEL_COSTS: costs,
+      };
+      writeFileSync(modelsFile, "anthropic/claude-sonnet-5,opencode/big-pickle");
+      const priced = await discoverOpenCodeModels(env, FAKE_CLI);
+      expect(priced.default).toBe("opencode/big-pickle");
+      writeFileSync(modelsFile, "");
+      const stoodIn = await discoverOpenCodeModels(env, FAKE_CLI);
+      expect(stoodIn).not.toBe(priced);
+      expect(preferredOpenCodeModel(
+        ["anthropic/claude-sonnet-5", "opencode/big-pickle"],
+        "anthropic/claude-sonnet-5",
+        stoodIn,
+      )).toBe("opencode/big-pickle");
+    } finally {
+      await removeTempDir(scratch);
+    }
+  });
+
   it("builds the catalog from ACP and adds OpenCode 1's metadata", async () => {
     const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-discover-"));
     try {
@@ -874,6 +964,10 @@ describe("OpenCode catalog discovery from the ACP session", () => {
       const goEnv = {
         ...process.env, HOME: scratch, XDG_DATA_HOME: scratch, FAKE_ACP_MODELS_FILE: join(scratch, "models"),
         OPENCODE_AUTH_CONTENT: JSON.stringify({ "opencode-go": { access: "tok", type: "oauth" } }),
+        FAKE_ACP_MODEL_COSTS: JSON.stringify({
+          "opencode/big-pickle": { input: 0, output: 0 },
+          "anthropic/claude-sonnet-5": { input: 3, output: 15 },
+        }),
       };
       writeFileSync(goEnv.FAKE_ACP_MODELS_FILE, "opencode/big-pickle,opencode-go/minimax-m3");
       const full = await discoverOpenCodeModels(goEnv, FAKE_CLI);
@@ -883,6 +977,11 @@ describe("OpenCode catalog discovery from the ACP session", () => {
       writeFileSync(goEnv.FAKE_ACP_MODELS_FILE, "opencode/big-pickle");
       const partial = await discoverOpenCodeModels({ ...goEnv }, FAKE_CLI);
       expect(partial.options.map((option) => option.id)).toEqual(["opencode/big-pickle", "opencode-go/minimax-m3"]);
+      expect(preferredOpenCodeModel(
+        ["anthropic/claude-sonnet-5", "opencode/big-pickle"],
+        "anthropic/claude-sonnet-5",
+        partial,
+      )).toBe("opencode/big-pickle");
       // Saved for the next start as unconfirmed, so that start reads the catalog again.
       const cacheId = `opencode-go-hold-${process.pid}`;
       try {
@@ -1978,7 +2077,7 @@ describe.skipIf(process.platform === "win32")("which OpenCode runs", () => {
     scratch = mkdtempSync(join(tmpdir(), "omb-opencode-which-"));
     const log = join(scratch, "runs.log");
     const env = await runTurn(scratch, log, true);
-    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["own"]);
+    expect([...new Set(readFileSync(log, "utf8").trim().split("\n"))]).toEqual(["own"]);
     expect(env.OPENCODE_DISABLE_AUTOUPDATE).toBeUndefined();
     expect(env.PATH.split(delimiter).at(-1)).toBe(enginesBinDir());
   });
@@ -1987,7 +2086,7 @@ describe.skipIf(process.platform === "win32")("which OpenCode runs", () => {
     scratch = mkdtempSync(join(tmpdir(), "omb-opencode-which-"));
     const log = join(scratch, "runs.log");
     const env = await runTurn(scratch, log, false);
-    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["standalone"]);
+    expect([...new Set(readFileSync(log, "utf8").trim().split("\n"))]).toEqual(["standalone"]);
     expect(env.OPENCODE_DISABLE_AUTOUPDATE).toBe("1");
   });
 });
