@@ -325,7 +325,7 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     if (bot.id !== input.fromBotId) {
       throw new ActBotAskRefused(`Only ${bot.name} speaks on ActBot from this server: ask ${bot.name} with coordinate_bots to pass it on.`, 403);
     }
-    if (!client.enrolled()) throw new ActBotAskRefused("This server is not enrolled with ActBot yet (Settings → ActBot).");
+    if (!client.enrolled()) throw new ActBotAskRefused("This server is not enrolled with ActBot yet (this server's Settings, ActBot section, in Advanced mode).");
     const text = input.text.trim();
     if (!text) throw new ActBotAskRefused("Write the question or the work to ask for.", 400);
     const target = pickTeammate(await teammates(), input.to);
@@ -349,7 +349,7 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     if ([...threads.values()].includes(from.fromThreadId)) {
       throw new ActBotAskRefused("This conversation answers someone writing from ActBot, so projects and tasks are not available here: they would use the owner's rights. The sender can create the task in ActBot.", 403);
     }
-    if (!client.enrolled()) throw new ActBotAskRefused("This server is not enrolled with ActBot yet (Settings → ActBot).");
+    if (!client.enrolled()) throw new ActBotAskRefused("This server is not enrolled with ActBot yet (this server's Settings, ActBot section, in Advanced mode).");
   }
 
   async function projects(from: { fromBotId: string; fromThreadId: string }): Promise<ActBotProject[]> {

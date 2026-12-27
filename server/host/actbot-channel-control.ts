@@ -28,7 +28,7 @@ export interface ActBotFrom { fromBotId: string; fromThreadId: string }
 /** The channel is off or not started, so there is nobody to ask. */
 export class ActBotChannelOff extends Error {
   readonly status = 409;
-  constructor() { super("The ActBot channel is off on this server (Settings → ActBot)."); }
+  constructor() { super("The ActBot channel is off on this server (this server's Settings, ActBot section, in Advanced mode)."); }
 }
 
 export interface ActBotChannelStatus {
