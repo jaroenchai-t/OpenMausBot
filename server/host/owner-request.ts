@@ -1,5 +1,6 @@
 // Which request of the server's one person a turn works for, read from the harness's records only. Used where a tool acts
 // with that person's rights elsewhere (ActBot projects and tasks), so everything unproven is nobody.
+import type { HandoffView } from "../coordinator.ts";
 import type { WorkOrigin } from "../peer-provenance.ts";
 import { handedOwnServerLender, lendingPerson, OWN_SERVER_LENDER, ownWindowLender, type OwnServer } from "../person-key.ts";
 import type { Message } from "../store.ts";
@@ -27,4 +28,30 @@ export function ownerRequestId({ own, generation, request, line, ownWindow, acti
   const writer = linePersonKey(line) ?? ownWindowLender(own, ownWindow);
   const owner = writer ? lendingPerson(writer, own, sessions) : handedOwnServerLender(own, request.origin, actingFor, sessions);
   return owner === OWN_SERVER_LENDER ? request.messageId ?? generation : null;
+}
+
+type HandedWork = Pick<HandoffView, "id" | "parentId" | "threadId" | "status" | "executions" | "question">;
+
+/** Still on its first turn with nothing said back. Anything else may have put a teammate's words into its requester's turn. */
+const silent = (work: HandedWork): boolean => (work.status === "queued" || work.status === "running") && work.executions <= 1 && work.question === undefined;
+
+/** A teammate's words came back into this turn's request, or into any request it was handed on from: the task could then be
+ * theirs rather than the owner's, so the owner has to ask again directly. `turnsOf`: every turn of the request `work` is
+ * a turn of, itself included. */
+export function heardFromTeammates(id: string, deps: {
+  node(id: string): HandedWork | undefined;
+  children(id: string): readonly HandedWork[];
+  turnsOf(id: string, threadId: string | undefined): Iterable<string>;
+}): boolean {
+  const seen = new Set<string>();
+  for (let at: string | undefined = id, from: string | undefined; at !== undefined && !seen.has(at);) {
+    seen.add(at);
+    const work = deps.node(at);
+    for (const turn of new Set([at, ...deps.turnsOf(at, work?.threadId)])) {
+      if (deps.children(turn).some((child) => child.id !== from && !silent(child))) return true;
+    }
+    from = at;
+    at = work?.parentId;
+  }
+  return false;
 }

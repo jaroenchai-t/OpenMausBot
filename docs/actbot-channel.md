@@ -80,6 +80,8 @@ The channel's bot can put work into ActBot with the identity the channel already
   a one-on-one chat, or work handed on from such a turn with `coordinate_bots`. Refused: any ActBot sender at any level and
   whatever their request opened or handed on, routines, webhooks, rooms, threads a bot opened, limited devices, and every
   server more than one person signs in to.
+- Once a teammate has answered during the request (or during one it was handed on from), both are refused until the owner
+  writes again: the task could otherwise be the teammate's idea, made with the owner's rights.
 - Both are refused for every other local bot (they pass the work to the channel's bot with `coordinate_bots`).
 
 ## Secrets
