@@ -55,3 +55,29 @@ export function heardFromTeammates(id: string, deps: {
   }
   return false;
 }
+
+/** Both checks for one turn, from the server's own records. */
+export function createOwnerRequests(deps: {
+  own(): OwnServer;
+  request(threadId: string): OwnerRequestFacts["request"];
+  messages(threadId: string): readonly Message[];
+  ownWindow(threadId: string, line: Message | undefined): boolean;
+  actingFor(threadId: string, generation: string): string | null;
+  sessions: OwnerRequestFacts["sessions"];
+  /** The hand-off a turn does, or the turn itself. */
+  workOf(generation: string): string;
+  node(id: string): HandedWork | undefined;
+  children(id: string): readonly HandedWork[];
+}) {
+  return ({ threadId, generation }: { threadId: string; generation: string }) => ({
+    ownerRequest(): string | null {
+      const request = deps.request(threadId);
+      const line = request?.messageId ? deps.messages(threadId).find((message) => message.id === request.messageId) : undefined;
+      return ownerRequestId({ own: deps.own(), generation, request, line, ownWindow: deps.ownWindow(threadId, line), actingFor: deps.actingFor(threadId, generation), sessions: deps.sessions });
+    },
+    heardFromTeammates: (): boolean => heardFromTeammates(deps.workOf(generation), {
+      node: deps.node, children: deps.children,
+      turnsOf: (id, workThread) => { const turns = deps.request(workThread ?? threadId)?.generations; return turns?.has(id) ? turns : []; },
+    }),
+  });
+}
