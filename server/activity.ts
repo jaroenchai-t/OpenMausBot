@@ -111,6 +111,8 @@ const TEAM_ACTION_KEYS: Record<string, string> = {
   list_bots: "activity.tool.team.listBots",
   actbot_list_bots: "activity.tool.team.actbotListBots",
   actbot_ask_bot: "activity.tool.team.actbotAskBot",
+  actbot_list_projects: "activity.tool.team.actbotListProjects",
+  actbot_create_task: "activity.tool.team.actbotCreateTask",
   list_room_targets: "activity.tool.team.listRoomTargets",
   list_rooms: "activity.tool.team.listRooms",
   list_shared_computers: "activity.tool.team.listSharedComputers",

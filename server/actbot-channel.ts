@@ -104,6 +104,26 @@ const agentPageSchema = z.object({
 });
 const idOnly = z.object({ id });
 
+/** A project this server's agent may see in ActBot; the name is text other people wrote. */
+export interface ActBotProject { id: string; key: string; name: string }
+const projectPageSchema = z.object({
+  items: z.array(z.object({ id, key: z.string().min(1).max(20), name: z.string().max(400), isArchived: z.boolean() })).max(500),
+  nextCursor: z.string().max(500).nullish(),
+});
+
+/** What a bot may set on a new task: the fields of Core's CreateTaskRequest it can know, with Core's limits. */
+export const actBotNewTaskSchema = z.object({
+  title: z.string().trim().min(1).max(300),
+  descriptionMd: z.string().max(50_000).optional(),
+  priority: z.enum(["Low", "Normal", "High", "Urgent"]).optional(),
+  state: z.enum(["Backlog", "Todo"]).optional(),
+  dueAt: z.iso.datetime({ offset: true }).optional(),
+  checklist: z.array(z.string().trim().min(1).max(1_000)).max(100).optional(),
+}).strict();
+export type ActBotNewTask = z.infer<typeof actBotNewTaskSchema>;
+const taskSchema = z.object({ id, number: z.string().min(1).max(40) });
+export type ActBotTask = z.infer<typeof taskSchema>;
+
 const inboxSchema = z.object({ items: z.array(z.object({ deliveryId: id, envelope: z.string().min(1) })).max(100) });
 export interface ActBotDelivery { deliveryId: string; envelope: ActBotEnvelope }
 
@@ -441,6 +461,35 @@ export function createActBotClient(options: ActBotClientOptions) {
       });
       if (!r.ok) throw new ActBotRefused(`message refused (HTTP ${r.status})`, r.status);
       return idOnly.parse(await r.json()).id;
+    },
+
+    /** The unarchived projects this agent may see. Core decides that per request (its owner's projects, ActBot ADR 0023). */
+    async projects(): Promise<ActBotProject[]> {
+      const found: ActBotProject[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < 20; page++) {
+        const r = await authed(`api/v1/projects?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+        if (!r.ok) throw new ActBotRefused(`project list refused (HTTP ${r.status})`, r.status);
+        const body = projectPageSchema.parse(await r.json());
+        for (const p of body.items) if (!p.isArchived) found.push({ id: p.id, key: p.key, name: p.name });
+        cursor = body.nextCursor ?? null;
+        if (!cursor) break;
+      }
+      return found;
+    },
+
+    /** A new task, created as this agent; Core checks that it may contribute to the project. `key` makes a retry create one. */
+    async createTask(projectId: string, task: ActBotNewTask, key: string): Promise<ActBotTask> {
+      const r = await authed(`api/v1/projects/${projectId}/tasks`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify(task),
+      });
+      if (!r.ok) {
+        const problem = z.object({ reason: z.string().regex(/^[a-z_]{1,60}$/) }).safeParse(await r.json().catch(() => null));
+        throw new ActBotRefused(`ActBot refused the task (HTTP ${r.status}${problem.success ? `, ${problem.data.reason}` : ""})`, r.status);
+      }
+      return taskSchema.parse(await r.json());
     },
 
     /** Reports an approval this bot took under a level-3 request, for ActBot's audit. A short label only. */

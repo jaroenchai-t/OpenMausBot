@@ -174,6 +174,33 @@ describe("actbot channel client", () => {
     expect(await c.openSecret({ ...env, message: { ...env.message, label: "Other" } })).toBeNull();
   });
 
+  it("lists unarchived projects across pages and creates a task as this agent, passing on ActBot's reason", async () => {
+    const c = client();
+    await c.enroll("abe_good");
+    const posted: Array<{ url: string; key: string | null; auth: string | null; body: unknown }> = [];
+    const enrolledFetch = core.fetch;
+    let refuse = false;
+    core.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input)), headers = new Headers(init?.headers);
+      if (url.pathname === "/api/v1/projects") {
+        const row = (projectId: string, key: string, isArchived: boolean) => ({ id: projectId, key, name: key, isArchived });
+        return url.searchParams.get("cursor") === "n" ? Response.json({ items: [row(IDS.message, "TWO", false)], nextCursor: null })
+          : Response.json({ items: [row(IDS.org, "ACT", false), row(IDS.agent, "OLD", true)], nextCursor: "n" });
+      }
+      if (url.pathname.endsWith("/tasks")) {
+        posted.push({ url: url.pathname, key: headers.get("idempotency-key"), auth: headers.get("authorization"), body: JSON.parse(String(init?.body)) });
+        return refuse ? Response.json({ reason: "not_project_member" }, { status: 403 }) : Response.json({ id: IDS.message, number: "ACT-7", title: "x" }, { status: 201 });
+      }
+      return enrolledFetch(input, init);
+    }) as typeof fetch;
+    const again = client();
+    expect((await again.projects()).map((p) => p.key)).toEqual(["ACT", "TWO"]);
+    await expect(again.createTask(IDS.org, { title: "x", checklist: ["a"] }, "k1")).resolves.toEqual({ id: IDS.message, number: "ACT-7" });
+    expect(posted[0]).toEqual({ url: `/api/v1/projects/${IDS.org}/tasks`, key: "k1", auth: "Bearer tok", body: { title: "x", checklist: ["a"] } });
+    refuse = true;
+    await expect(again.createTask(IDS.org, { title: "x" }, "k2")).rejects.toMatchObject({ status: 403, message: expect.stringContaining("not_project_member") });
+  });
+
   it("forgets a delivery id only after a day", async () => {
     const c = client();
     expect(c.seen(IDS.delivery)).toBe(false);

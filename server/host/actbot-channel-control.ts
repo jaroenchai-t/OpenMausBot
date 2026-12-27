@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { ACTBOT_HPKE_STATE_FILE, ACTBOT_STATE_FILE } from "../actbot-channel.ts";
+import { ACTBOT_HPKE_STATE_FILE, ACTBOT_STATE_FILE, type ActBotNewTask, type ActBotProject } from "../actbot-channel.ts";
 import {
   actBotSettingsFromEnv, bootstrapCodeWaiting, readActBotSettings, writeActBotSettings,
   type ActBotSettings, type ActBotSettingsSource,
@@ -18,7 +18,12 @@ export interface ActBotChannelRunner {
   /** The id of the local bot the channel speaks for, when it exists. */
   botId?(): string | null;
   ask?(input: { fromBotId: string; fromThreadId: string; to: string; text: string }): Promise<{ to: string; conversationId: string }>;
+  /** ActBot projects the channel bot can see, and a new task in one. */
+  projects?(from: ActBotFrom): Promise<ActBotProject[]>;
+  createTask?(input: ActBotFrom & { requestId: string; project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }>;
 }
+/** The bot and conversation a tool call comes from, taken from its capability. */
+export interface ActBotFrom { fromBotId: string; fromThreadId: string }
 
 /** The channel is off or not started, so there is nobody to ask. */
 export class ActBotChannelOff extends Error {
@@ -110,6 +115,14 @@ export function createActBotChannelControl(deps: {
     ask(input: { fromBotId: string; fromThreadId: string; to: string; text: string }): Promise<{ to: string; conversationId: string }> {
       if (!runner?.ask) return Promise.reject(new ActBotChannelOff());
       return runner.ask(input);
+    },
+    projects(from: ActBotFrom): Promise<ActBotProject[]> {
+      if (!runner?.projects) return Promise.reject(new ActBotChannelOff());
+      return runner.projects(from);
+    },
+    createTask(input: ActBotFrom & { requestId: string; project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }> {
+      if (!runner?.createTask) return Promise.reject(new ActBotChannelOff());
+      return runner.createTask(input);
     },
     status(): ActBotChannelStatus {
       const { source, settings } = current();

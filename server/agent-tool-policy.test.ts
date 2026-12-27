@@ -41,7 +41,9 @@ describe("built-in agent tool read policy", () => {
     "manage_trigger", "memory_log", "manage_room", "create_room", "wait_until", "cancel_wait", "propose_profile", "skill_manage",
     // Read through their action tools, never as read-only names of their own.
     "list_triggers", "list_trigger_events", "session_read",
-    "propose_team_setup", "propose_bot_deletion",
+    "propose_team_setup", "propose_bot_deletion", "actbot_ask_bot",
+    // Shows the owner's private ActBot projects: never a reviewed read.
+    "actbot_list_projects", "actbot_create_task",
     "list_secrets", "read_credentials", "list_bots_and_delete", "unknown", "",
     "mcp__agents__list_bots", "agents.list_bots", "LIST_BOTS", " list_bots",
   ])("does not infer read access for %s", (name) => {

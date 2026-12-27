@@ -19,7 +19,7 @@ import type { ResolvedSender } from "../../shared/wire.ts";
 import { writeFileAtomic } from "../atomic.ts";
 import {
   ActBotRefused, actBotMode, actBotSenderName, dropBootstrapCode, effectiveLevel, readBootstrapCode,
-  type ActBotCard, type ActBotClient, type ActBotEnvelope, type ActBotLevel, type ActBotMode,
+  type ActBotCard, type ActBotClient, type ActBotEnvelope, type ActBotLevel, type ActBotMode, type ActBotNewTask, type ActBotProject,
 } from "../actbot-channel.ts";
 import type { RequestOutcome } from "../contracts.ts";
 import type { DirectSendInput, DirectSendReceipt } from "../direct-send.ts";
@@ -60,6 +60,15 @@ export function pickTeammate<T extends { principalId: string; name: string }>(li
   if (!want) return null;
   return list.find((t) => t.principalId === want) ?? list.find((t) => t.name.trim().toLowerCase() === want)
     ?? (want.length >= 8 ? list.find((t) => t.principalId.startsWith(want)) ?? null : null);
+}
+
+/** A project by key or name (case-insensitive) or id. A name two projects share picks neither. */
+export function pickProject(list: readonly ActBotProject[], ref: string): ActBotProject | null {
+  const want = ref.trim().toLowerCase();
+  const exact = list.find((p) => p.key.toLowerCase() === want || p.id === want);
+  if (exact) return exact;
+  const named = list.filter((p) => p.name.trim().toLowerCase() === want);
+  return named.length === 1 ? named[0]! : null;
 }
 
 /** Fixed words for a run that ended without an answer: the cause stays here (it can hold engine logs or paths). */
@@ -328,6 +337,37 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     return { to: target.name, conversationId };
   }
 
+  /** Projects and tasks are reached with this server's one ActBot identity, which sees what the bot's owner sees. So only
+   * the channel's bot uses it. The route has already proven the turn works for the owner's own request (owner-request.ts);
+   * a conversation opened for an ActBot sender, whatever their level, is refused here as well. */
+  function requireTaskAccess(from: { fromBotId: string; fromThreadId: string }): void {
+    const bot = channelBot();
+    if (!bot) throw new ActBotAskRefused("The ActBot channel's bot does not exist on this server.");
+    if (bot.id !== from.fromBotId) {
+      throw new ActBotAskRefused(`Only ${bot.name} works in ActBot from this server: ask ${bot.name} with coordinate_bots to do it.`, 403);
+    }
+    if ([...threads.values()].includes(from.fromThreadId)) {
+      throw new ActBotAskRefused("This conversation answers someone writing from ActBot, so projects and tasks are not available here: they would use the owner's rights. The sender can create the task in ActBot.", 403);
+    }
+    if (!client.enrolled()) throw new ActBotAskRefused("This server is not enrolled with ActBot yet (Settings → ActBot).");
+  }
+
+  async function projects(from: { fromBotId: string; fromThreadId: string }): Promise<ActBotProject[]> {
+    requireTaskAccess(from);
+    return client.projects();
+  }
+
+  /** Creates a task as this server's agent. The same task sent again for the same request (a retry after a lost answer)
+   * carries the same key, so ActBot creates it once; the person asking again is a new request and makes another. */
+  async function createTask(input: { fromBotId: string; fromThreadId: string; requestId: string; project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }> {
+    requireTaskAccess(input);
+    const project = pickProject(await client.projects(), input.project);
+    if (!project) throw new ActBotAskRefused(`No single ActBot project "${input.project.slice(0, 80)}" that this bot can see: call actbot_list_projects for the keys.`, 404);
+    const key = `actbot-task-${createHash("sha256").update(JSON.stringify([input.fromThreadId, input.requestId, project.id, input.task])).digest("base64url")}`;
+    const created = await client.createTask(project.id, input.task, key);
+    return { ...created, project: project.key };
+  }
+
   /** Posts a run's final reply once the conversation's records settle it; ended without text posts nothing. */
   async function settle(run: Run): Promise<void> {
     if (replying.has(run.deliveryId)) return;
@@ -476,6 +516,8 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     stop(): void { stopped = true; clearInterval(beat); unsubscribe(); },
     teammates,
     ask,
+    projects,
+    createTask,
     botId: (): string | null => channelBot()?.id ?? null,
     /** For tests: one delivery as the loop would handle it. */
     handle,
