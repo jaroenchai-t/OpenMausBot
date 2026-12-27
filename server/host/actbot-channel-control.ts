@@ -20,7 +20,7 @@ export interface ActBotChannelRunner {
   ask?(input: { fromBotId: string; fromThreadId: string; to: string; text: string }): Promise<{ to: string; conversationId: string }>;
   /** ActBot projects the channel bot can see, and a new task in one. */
   projects?(from: ActBotFrom): Promise<ActBotProject[]>;
-  createTask?(input: ActBotFrom & { project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }>;
+  createTask?(input: ActBotFrom & { requestId: string; project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }>;
 }
 /** The bot and conversation a tool call comes from, taken from its capability. */
 export interface ActBotFrom { fromBotId: string; fromThreadId: string }
@@ -120,7 +120,7 @@ export function createActBotChannelControl(deps: {
       if (!runner?.projects) return Promise.reject(new ActBotChannelOff());
       return runner.projects(from);
     },
-    createTask(input: ActBotFrom & { project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }> {
+    createTask(input: ActBotFrom & { requestId: string; project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }> {
       if (!runner?.createTask) return Promise.reject(new ActBotChannelOff());
       return runner.createTask(input);
     },

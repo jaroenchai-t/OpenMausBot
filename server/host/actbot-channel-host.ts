@@ -338,8 +338,8 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
   }
 
   /** Projects and tasks are reached with this server's one ActBot identity, which sees what the bot's owner sees. So only
-   * the channel's bot uses it, and never in a conversation opened for an ActBot sender, whatever their level: engines
-   * pre-approve the agents tools, so no card would stop a colleague from reading or writing with the owner's rights. */
+   * the channel's bot uses it. The route has already proven the turn works for the owner's own request (owner-request.ts);
+   * a conversation opened for an ActBot sender, whatever their level, is refused here as well. */
   function requireTaskAccess(from: { fromBotId: string; fromThreadId: string }): void {
     const bot = channelBot();
     if (!bot) throw new ActBotAskRefused("The ActBot channel's bot does not exist on this server.");
@@ -357,13 +357,13 @@ export function createActBotChannelHost(deps: ActBotChannelDeps) {
     return client.projects();
   }
 
-  /** Creates a task as this server's agent. The same task sent again from the same conversation (a retry after a lost
-   * answer) carries the same key, so ActBot creates it once. */
-  async function createTask(input: { fromBotId: string; fromThreadId: string; project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }> {
+  /** Creates a task as this server's agent. The same task sent again for the same request (a retry after a lost answer)
+   * carries the same key, so ActBot creates it once; the person asking again is a new request and makes another. */
+  async function createTask(input: { fromBotId: string; fromThreadId: string; requestId: string; project: string; task: ActBotNewTask }): Promise<{ id: string; number: string; project: string }> {
     requireTaskAccess(input);
     const project = pickProject(await client.projects(), input.project);
     if (!project) throw new ActBotAskRefused(`No single ActBot project "${input.project.slice(0, 80)}" that this bot can see: call actbot_list_projects for the keys.`, 404);
-    const key = `actbot-task-${createHash("sha256").update(JSON.stringify([input.fromThreadId, project.id, input.task])).digest("base64url")}`;
+    const key = `actbot-task-${createHash("sha256").update(JSON.stringify([input.fromThreadId, input.requestId, project.id, input.task])).digest("base64url")}`;
     const created = await client.createTask(project.id, input.task, key);
     return { ...created, project: project.key };
   }

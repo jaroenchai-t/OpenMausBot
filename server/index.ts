@@ -277,7 +277,7 @@ import { createBotAccessBulkRoutes } from "./routes/bot-access-bulk.ts";
 import { cloudPowerNow, createCloudPower, registerCloudPower, wokeFromSleep, type CloudPower } from "./cloud-power.ts"; import { createWokeNotifier } from "./cloud-woke.ts"; import { botsWorking, tellWorkChanges, type WorkChanged } from "./bots-working.ts"; import { createSharedComputerRoutes } from "./routes/shared-computers.ts";
 import { lentCopies, noteSyncBotTurn } from "./routes/cloud-sync.ts"; import { mcpReconnectLine, retryBrokeredMcp } from "./bot-box/broker-mcp.ts"; import { createSetupRecovery } from "./host/setup-recovered.ts";
 import { type CloudOwnership } from "./cloud-owner.ts"; import { memberLoginRefusal, personalMoveRefusal } from "./cloud-team.ts"; import { createGroupMakers, type GroupChange } from "./host/group-makers.ts"; import { createCloudTeamHost, type MemberProfile } from "./host/cloud-team-host.ts"; import { createTeamFilesHost } from "./host/team-files-host.ts"; import { createTeamFilesRoutes } from "./routes/team-files.ts"; import { engineHomes } from "./engine-homes/engine-homes.ts"; import { audienceMember, baseBotId, layerId, memberAudience } from "./audience.ts"; import { createPersonRooms, createRoomReads, type OwnGroupFrames } from "./host/room-reads.ts"; import { createPersonBotOrder } from "./host/person-bot-order.ts"; import { createMeRoutes } from "./routes/me.ts"; import { cleanDisplayName, createOwnerDevices, createPersonNames, seedFromPairing, selfHostedMember } from "./host/person-names.ts"; import { createTeamPhoneRoutes } from "./routes/team-phone.ts"; import { settleCloudHome } from "./cloud-home-settle.ts"; import { CLOUD_NOBODY_KEY, CLOUD_OUTSIDE_KEY } from "./cloud-sharing.ts"; import { createTelegramHost } from "./host/telegram-host.ts"; import { createTeamSlackHost, type TeamSlackHostDeps } from "./host/team-slack-host.ts"; import { createTeamSlackMessages } from "./team-slack.ts"; import { createTeamSlackRoutes } from "./routes/team-slack.ts";
-import { actBotNewTaskSchema, createActBotClient } from "./actbot-channel.ts"; import { createActBotChannelHost } from "./host/actbot-channel-host.ts"; import { createActBotChannelControl } from "./host/actbot-channel-control.ts"; import { actBotOrigin } from "./actbot-settings.ts"; import { createActBotSettingsRoutes } from "./routes/actbot-settings.ts";
+import { actBotNewTaskSchema, createActBotClient } from "./actbot-channel.ts"; import { ownerRequestId } from "./host/owner-request.ts"; import { createActBotChannelHost } from "./host/actbot-channel-host.ts"; import { createActBotChannelControl } from "./host/actbot-channel-control.ts"; import { actBotOrigin } from "./actbot-settings.ts"; import { createActBotSettingsRoutes } from "./routes/actbot-settings.ts";
 import { createCloudMoveRoutes } from "./cloud-move-http.ts";
 import { RESTART_EXIT_CODE } from "./restart.ts"; import { installCrashGuard, SERVER_ERROR_CAUSE } from "./crash-guard.ts"; import { markRequestArrival } from "./perf/loop-stalls.ts"; import { createThreadMaps, keepThreadEntry } from "./host/thread-maps.ts"; import { botLimitRefusal, workspaceBotLimit } from "./bot-limit.ts";
 import { applyMeetingAccess, applyIncludedXMessage, holdIncludedServices, hostingCredential, researchCredential, trialCreditCredential, xCredential, xResearchStatus } from "./included-services.ts"; import { applyPhoneLinkMessage, phoneLinkPart } from "./phone-link.ts"; import { createLocalVmAvailability, waitForLocalVmDesktop } from "./local-vm-availability.ts"; import { createResearchAvailability } from "./research.ts";
@@ -13400,13 +13400,25 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         if (path === "/api/internal/actbot/bots") {
           try { return json(res, 200, { bots: await actbotChannel.teammates() }); } catch (cause) { return failed(cause); }
         }
+        // Projects and tasks carry the owner's rights in ActBot and no card stands in between: only a turn proven to work
+        // for the owner's own request gets them, handed-on work included. Everything unproven is refused.
+        const ownerRequest = () => {
+          const { threadId, generation } = internalCapability, request = directRequestOwners.get(threadId);
+          const line = request?.messageId ? store.messagesFor(threadId).find((message) => message.id === request.messageId) : undefined;
+          return CLOUD_HOME ? null : ownerRequestId({ own: ownHome.ownServer(), generation, request, line, ownWindow: ownersLine(threadId, line),
+            actingFor: actingPeople.requester(threadId, generation), sessions: () => sessions.list() });
+        };
+        const requestId = path === "/api/internal/actbot/projects" || path === "/api/internal/actbot/tasks" ? ownerRequest() : null;
+        if (path !== "/api/internal/actbot/ask" && !requestId) {
+          return json(res, 403, { error: "ActBot projects and tasks use the owner's rights, so they work only when the owner's own message in this chat, or work handed on from it with coordinate_bots, started this turn. Don't try another way: tell the person to ask for it in your own chat." });
+        }
         if (path === "/api/internal/actbot/projects") {
           try { return json(res, 200, { projects: await actbotChannel.projects(from) }); } catch (cause) { return failed(cause); }
         }
         if (path === "/api/internal/actbot/tasks") {
           const wanted = z.object({ project: z.string().trim().min(1).max(200), task: actBotNewTaskSchema }).safeParse(await readInternalBody());
           if (!wanted.success) return json(res, 400, { error: `Not a valid ActBot task: ${wanted.error.issues.slice(0, 3).map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}` });
-          try { return json(res, 201, await actbotChannel.createTask({ ...from, ...wanted.data })); } catch (cause) { return failed(cause); }
+          try { return json(res, 201, await actbotChannel.createTask({ ...from, requestId: requestId!, ...wanted.data })); } catch (cause) { return failed(cause); }
         }
         const parsed = z.object({ to: z.string().trim().min(1).max(120), message: z.string().trim().min(1).max(20_000) }).safeParse(await readInternalBody());
         if (!parsed.success) return json(res, 400, { error: "actbot_ask_bot takes to (a teammate's name from actbot_list_bots) and message (1-20000 characters)." });

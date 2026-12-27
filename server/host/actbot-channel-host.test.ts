@@ -166,9 +166,9 @@ describe("actbot channel host", () => {
     expect(ctx.client.post).not.toHaveBeenCalled();
   });
 
-  it("creates a task in a project named by key or name, with one key for the same task sent again", async () => {
+  it("creates a task in a project named by key or name, with one key per request and task", async () => {
     ctx = setup(envelope());
-    const input = { fromBotId: "bot1", fromThreadId: "t-local", project: "act", task: { title: "Fix login" } };
+    const input = { fromBotId: "bot1", fromThreadId: "t-local", requestId: "m1", project: "act", task: { title: "Fix login" } };
     await expect(ctx.host.createTask(input)).resolves.toEqual({ id: ASKED_MESSAGE, number: "ACT-7", project: "ACT" });
     await ctx.host.createTask({ ...input, project: "ActBot" });
     await ctx.host.createTask({ ...input, task: { title: "Fix logout" } });
@@ -176,15 +176,17 @@ describe("actbot channel host", () => {
     expect(calls[0]!.slice(0, 2)).toEqual([PROJECT, { title: "Fix login" }]);
     expect(calls[1]![2]).toBe(calls[0]![2]);
     expect(calls[2]![2]).not.toBe(calls[0]![2]);
+    await ctx.host.createTask({ ...input, requestId: "m2" });
+    expect(calls[3]![2]).not.toBe(calls[0]![2]);
   });
 
   it("refuses projects and tasks to another local bot, an unknown project and a name two projects share", async () => {
     ctx = setup(envelope());
     const task = { title: "x" };
     await expect(ctx.host.projects({ fromBotId: "bot2", fromThreadId: "t" })).rejects.toMatchObject({ status: 403 });
-    await expect(ctx.host.createTask({ fromBotId: "bot2", fromThreadId: "t", project: "ACT", task })).rejects.toMatchObject({ status: 403 });
+    await expect(ctx.host.createTask({ fromBotId: "bot2", fromThreadId: "t", requestId: "m1", project: "ACT", task })).rejects.toMatchObject({ status: 403 });
     for (const project of ["NOPE", "Same"]) {
-      await expect(ctx.host.createTask({ fromBotId: "bot1", fromThreadId: "t", project, task })).rejects.toMatchObject({ status: 404 });
+      await expect(ctx.host.createTask({ fromBotId: "bot1", fromThreadId: "t", requestId: "m1", project, task })).rejects.toMatchObject({ status: 404 });
     }
     expect(ctx.client.createTask).not.toHaveBeenCalled();
   });
@@ -195,7 +197,7 @@ describe("actbot channel host", () => {
     const fromThreadId = level === 1 ? ctx.relay.mock.calls[0]![0].threadId : ctx.send.mock.calls[0]![0].threadId!;
     const from = { fromBotId: "bot1", fromThreadId };
     await expect(ctx.host.projects(from)).rejects.toMatchObject({ status: 403 });
-    await expect(ctx.host.createTask({ ...from, project: "ACT", task: { title: "x" } })).rejects.toMatchObject({ status: 403 });
+    await expect(ctx.host.createTask({ ...from, requestId: "m1", project: "ACT", task: { title: "x" } })).rejects.toMatchObject({ status: 403 });
     expect(ctx.client.projects).not.toHaveBeenCalled();
     await expect(ctx.host.projects({ fromBotId: "bot1", fromThreadId: "t-owner" })).resolves.toHaveLength(3);
   });
