@@ -52,7 +52,7 @@ export interface CatalogProfile {
   meetings?: boolean;
   /** The plan's included app hosting reaches this server: publish_app is mounted. */
   appHosting?: boolean;
-  /** This bot is the one this server's ActBot channel speaks for (ADR 0013): actbot_list_bots and actbot_ask_bot are
+  /** This bot is the one this server's ActBot channel speaks for (ADR 0013): the actbot_* tools are
    * mounted. Absent means off, so no other bot's catalog grows. */
   actbot?: boolean;
   /** The tool groups this bot's person turned off: none of their tools is mounted. */

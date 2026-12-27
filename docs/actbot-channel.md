@@ -67,6 +67,18 @@ organization, like `list_bots` / `coordinate_bots` on one server:
 - Other local bots can't speak on ActBot (the server has one ActBot identity); they pass work to the channel's bot
   with `coordinate_bots`. Only a bot's own turn reaches `/api/internal/actbot/*`.
 
+## Projects and tasks
+
+The channel's bot can put work into ActBot with the identity the channel already has; no Node Agent or token is needed:
+
+- `actbot_list_projects` lists the unarchived projects the agent can see: its owner's projects (ActBot ADR 0023).
+- `actbot_create_task` (`project`, `title`, optional `description`, `priority`, `state`, `due_at`, `checklist`) creates one
+  task as the agent. ActBot decides whether it may (`project.contribute`) and audits it. The same task sent again from the
+  same conversation is created once. Creating a task starts no work.
+- Both are refused in every conversation opened for an ActBot sender, at any level: they carry the owner's project rights,
+  and engines pre-approve the built-in agents tools, so no approval card would stand in between.
+- Both are refused for every other local bot (they pass the work to the channel's bot with `coordinate_bots`).
+
 ## Secrets
 
 After enrolling, the server makes a P-256 key and registers its public half with ActBot (`PUT /agent/v1/channel/hpke-key`).

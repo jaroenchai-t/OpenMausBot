@@ -12,6 +12,7 @@ const DELIVERY = "55555555-5555-4555-8555-555555555555";
 const TEAMMATE = "99999999-9999-4999-8999-999999999999";
 const TEAM_DM = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const ASKED_MESSAGE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const PROJECT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const CONVERSATION = "66666666-6666-4666-8666-666666666666";
 
 function envelope(over: Partial<ActBotEnvelope> = {}): ActBotEnvelope {
@@ -43,7 +44,9 @@ function setup(env: ActBotEnvelope | null, opts: { maxLevel?: ActBotLevel; sendF
     channelBots: vi.fn(async () => [{ principalId: TEAMMATE, name: "Aomsin", status: "Idle" }]),
     directWith: vi.fn(async () => TEAM_DM),
     post: vi.fn(async () => ASKED_MESSAGE),
-  } as unknown as ActBotClient & { ack: Fn; reply: Fn; remember: Fn; audit: Fn; channelBots: Fn; directWith: Fn; post: Fn };
+    projects: vi.fn(async () => [{ id: PROJECT, key: "ACT", name: "ActBot" }, { id: TEAM_DM, key: "TWO", name: "Same" }, { id: TEAMMATE, key: "TRE", name: "same" }]),
+    createTask: vi.fn(async () => ({ id: ASKED_MESSAGE, number: "ACT-7" })),
+  } as unknown as ActBotClient & { projects: Fn; createTask: Fn; ack: Fn; reply: Fn; remember: Fn; audit: Fn; channelBots: Fn; directWith: Fn; post: Fn };
   const paths = new Map<string, Message[]>();
   /** Every message of a thread, other branches included; defaults to the active path. */
   const all = new Map<string, Message[]>();
@@ -161,6 +164,40 @@ describe("actbot channel host", () => {
     await expect(ctx.host.ask({ fromBotId: "bot2", fromThreadId: "t", to: "Aomsin", text: "hi" })).rejects.toMatchObject({ status: 403 });
     await expect(ctx.host.ask({ fromBotId: "bot1", fromThreadId: "t", to: "Nobody", text: "hi" })).rejects.toMatchObject({ status: 404 });
     expect(ctx.client.post).not.toHaveBeenCalled();
+  });
+
+  it("creates a task in a project named by key or name, with one key for the same task sent again", async () => {
+    ctx = setup(envelope());
+    const input = { fromBotId: "bot1", fromThreadId: "t-local", project: "act", task: { title: "Fix login" } };
+    await expect(ctx.host.createTask(input)).resolves.toEqual({ id: ASKED_MESSAGE, number: "ACT-7", project: "ACT" });
+    await ctx.host.createTask({ ...input, project: "ActBot" });
+    await ctx.host.createTask({ ...input, task: { title: "Fix logout" } });
+    const calls = ctx.client.createTask.mock.calls;
+    expect(calls[0]!.slice(0, 2)).toEqual([PROJECT, { title: "Fix login" }]);
+    expect(calls[1]![2]).toBe(calls[0]![2]);
+    expect(calls[2]![2]).not.toBe(calls[0]![2]);
+  });
+
+  it("refuses projects and tasks to another local bot, an unknown project and a name two projects share", async () => {
+    ctx = setup(envelope());
+    const task = { title: "x" };
+    await expect(ctx.host.projects({ fromBotId: "bot2", fromThreadId: "t" })).rejects.toMatchObject({ status: 403 });
+    await expect(ctx.host.createTask({ fromBotId: "bot2", fromThreadId: "t", project: "ACT", task })).rejects.toMatchObject({ status: 403 });
+    for (const project of ["NOPE", "Same"]) {
+      await expect(ctx.host.createTask({ fromBotId: "bot1", fromThreadId: "t", project, task })).rejects.toMatchObject({ status: 404 });
+    }
+    expect(ctx.client.createTask).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2, 3] as const)("refuses projects and tasks in a conversation opened for an ActBot sender at level %i", async (level) => {
+    ctx = setup(envelope({ level }));
+    await ctx.host.handle({ deliveryId: DELIVERY, envelope: "jws" });
+    const fromThreadId = level === 1 ? ctx.relay.mock.calls[0]![0].threadId : ctx.send.mock.calls[0]![0].threadId!;
+    const from = { fromBotId: "bot1", fromThreadId };
+    await expect(ctx.host.projects(from)).rejects.toMatchObject({ status: 403 });
+    await expect(ctx.host.createTask({ ...from, project: "ACT", task: { title: "x" } })).rejects.toMatchObject({ status: 403 });
+    expect(ctx.client.projects).not.toHaveBeenCalled();
+    await expect(ctx.host.projects({ fromBotId: "bot1", fromThreadId: "t-owner" })).resolves.toHaveLength(3);
   });
 
   it("resumes the asking conversation with the teammate's answer and posts nothing back", async () => {
